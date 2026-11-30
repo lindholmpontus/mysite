@@ -41,7 +41,8 @@ export const SUN = {
 //                (which is also toward the sun). Turned into a world
 //                orientation below, since every planet is viewed from a
 //                different direction.
-//   maps       — texture files (map; Earth adds clouds + ocean mask)
+//   maps       — texture files (map; Earth adds clouds, an ocean mask and
+//                its city lights at night)
 //   limb       — Minnaert exponent: < 1 = the flatter disc real photos show
 //   atmosphere — vertical optical depth per RGB channel for Rayleigh and haze
 //                scattering, and the density scale height (fraction of radius)
@@ -49,7 +50,9 @@ export const SUN = {
 //                or `bands` — narrow rings drawn procedurally (Uranus)
 //   moons      — radius and orbit distance in planet radii, period in seconds
 //                (negative = retrograde), `incl` tips the orbit out of the
-//                equator; `shadow` = it casts a shadow on the planet
+//                equator; `shadow` = it casts a shadow on the planet; `map` =
+//                a surface texture (otherwise the surface is procedural,
+//                from `look`)
 const PLANET_LOOKS = [
   {
     id: "about",
@@ -58,7 +61,7 @@ const PLANET_LOOKS = [
     legMkm: 149.6,
     name: "About Me",
     section: "about",
-    maps: { map: "earth.jpg", clouds: "earth_clouds.jpg", ocean: "earth_ocean.jpg" },
+    maps: { map: "earth.jpg", clouds: "earth_clouds.jpg", ocean: "earth_ocean.jpg", night: "earth_night.jpg" },
     limb: 0.92,
     atmosphere: { rayleigh: [0.05, 0.11, 0.26], haze: [0.02, 0.02, 0.02], scaleHeight: 0.0045 },
     accent: "#5b9dff",
@@ -74,6 +77,7 @@ const PLANET_LOOKS = [
         period: 260,
         phase: 5.38,
         incl: 0.1,
+        map: "moon.jpg", // the real thing; its near side is kept turned to Earth
         look: { light: "#a8a6a2", dark: "#5c5a58", scale: 2.2, seas: 0.75 },
       },
     ],

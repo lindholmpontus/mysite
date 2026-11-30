@@ -56,7 +56,7 @@ export default function Planet({ planet, quality = "high", sunPos = ORIGIN }) {
     const aniso = Math.min(8, gl.capabilities.getMaxAnisotropy());
     for (const [key, t] of Object.entries(tex)) {
       t.anisotropy = aniso;
-      if (key === "map" || key === "ring") {
+      if (key === "map" || key === "ring" || key === "night") {
         t.colorSpace = THREE.SRGBColorSpace;
       } else {
         // grayscale data (cloud cover, ocean mask): one channel on the GPU

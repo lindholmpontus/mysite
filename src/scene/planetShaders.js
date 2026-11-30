@@ -1,8 +1,9 @@
 // planetShaders.js — the realistic look, as three ShaderMaterials:
 //   - planet surface: Minnaert limb shading (real planets photograph as flat-ish
 //     discs, not Lambert "CG balls"), Earth's drifting clouds + cloud shadows +
-//     ocean sun glint, the shadow Saturn's rings cast on the globe, and the
-//     shadow of a moon passing between the planet and the sun
+//     ocean sun glint + city lights on the night side, the shadow Saturn's
+//     rings cast on the globe, and the shadow of a moon passing between the
+//     planet and the sun
 //   - atmosphere shell: single-scattering ray march (Rayleigh + haze) — the thin
 //     bright limb, blue haze over the disc edge, and extinction of what's behind
 //   - Saturn's rings: a real radial opacity profile, lit/unlit face, and the
@@ -81,6 +82,9 @@ const surfaceFragment = /* glsl */ `
   #ifdef USE_MOON_SHADOW
   uniform vec4 uMoon; // xyz = the moon's centre (world), w = its radius
   #endif
+  #ifdef USE_NIGHT
+  uniform sampler2D uNight;
+  #endif
   varying vec2 vUv;
   varying vec3 vPosW;
   varying vec3 vToCam;
@@ -139,13 +143,27 @@ const surfaceFragment = /* glsl */ `
     col *= 1.0 - 0.92 * step(0.0, ahead) * (1.0 - smoothstep(uMoon.w * 0.75, uMoon.w * 1.3, miss));
     #endif
 
-    gl_FragColor = vec4(col * uSunColor + albedo * uAmbient, 1.0);
+    vec3 emitted = vec3(0.0);
+    #ifdef USE_NIGHT
+    // city lights: the map's base is a very dark blue, so take only what
+    // rises above it; they come on across the terminator and are dimmed
+    // under cloud
+    vec3 nightMap = texture2D(uNight, vUv).rgb;
+    float glow = max(max(nightMap.r, nightMap.g) - 0.012, 0.0);
+    float dusk = 1.0 - smoothstep(-0.14, 0.06, dot(N, L));
+    emitted = vec3(1.0, 0.74, 0.42) * glow * dusk * 5.0;
+    #ifdef USE_CLOUDS
+    emitted *= 1.0 - 0.7 * cloud;
+    #endif
+    #endif
+
+    gl_FragColor = vec4(col * uSunColor + albedo * uAmbient + emitted, 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
   }
 `;
 
-// maps: { map, clouds?, ocean? } (loaded textures); ring: { texture, inner,
+// maps: { map, clouds?, ocean?, night? } (loaded textures); ring: { texture, inner,
 // outer } for the ring-shadow variant; moonShadow: a moon will report its
 // position (see Moons.jsx); sunPos: world position of the light
 export function createSurfaceMaterial({ maps, limb = 0.9, ring = null, moonShadow = false, sunPos = [0, 0, 0] }) {
@@ -162,6 +180,10 @@ export function createSurfaceMaterial({ maps, limb = 0.9, ring = null, moonShado
     uniforms.uClouds = { value: maps.clouds };
     uniforms.uOcean = { value: maps.ocean };
     uniforms.uCloudShift = { value: 0 };
+  }
+  if (maps.night) {
+    defines.USE_NIGHT = "";
+    uniforms.uNight = { value: maps.night };
   }
   if (ring) {
     defines.USE_RING_SHADOW = "";
