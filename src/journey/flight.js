@@ -1,227 +1,334 @@
-// flight.js — a leg between two stops, flown as a timed, fully analytic
-// maneuver. The camera no longer chases a damped scroll value through speed
-// and turn-rate clamps (that gave ~0.6 s of dead time after every scroll, mid-
-// flight braking whenever a clamp bit, and jittery acceleration). Instead:
+// flight.js — one leg of the journey: out of a parking orbit, a jump across
+// tens of thousands of units, and a swing into orbit around the next body.
 //
-//   - the route curve is re-parameterised by DISTANCE per leg, so the ship's
-//     speed along it is exactly what the profile says (no wobble from uneven
-//     control-point spacing);
-//   - distance over time is an S-curve: smootherstep punch-out -> cruise ->
-//     a longer smootherstep brake. Position, velocity and acceleration are all
-//     continuous by construction — nothing ever clamps mid-flight;
-//   - the view aims a fixed distance ahead along the path, blended from the
-//     departure framing into the arrival framing, so every leg starts and
-//     ends exactly on the parked pose;
-//   - banking comes from the path's real curvature (lateral acceleration).
+// THE PATH is built at the moment of departure, from wherever the ship is on
+// its orbit:
+//   1. the turn-out — a short run along the orbit, then a banked turn onto
+//      the course (a rounded corner, so the ship is still going around the
+//      body as it leaves);
+//   2. the course — dead straight to the next body's "approach fix";
+//   3. the hook — a long arc from the fix that ends exactly on the next
+//      parking orbit, moving along it. The body swings from dead ahead to
+//      abeam, and its lit face from full to gibbous, as you come round.
 //
-// Same curve as before, so scripts/verify-route.mjs clearances still hold.
+// THE SPEED is a function of where you are, not of time: near either end it
+// is tied to the distance from that end (so you leave gently and arrive
+// gently, whatever the leg's length), and in between it grows and decays
+// exponentially — which is why a body swells at a steady rate as you close
+// on it instead of sitting as a dot and then exploding. The flight is
+// integrated each frame from that speed field; it has no fixed duration, but
+// every leg comes out at about 3.5 s.
+//
+// PURE module (three only), shared with scripts/verify-route.mjs.
 import * as THREE from "three";
-import { STOPS, ROUTE, sampleJourney, scrollTargetFor } from "./journeyConfig";
+import { composeView, stopOffsets, slotFor, driftAngle } from "./layout.js";
 
 export const FLIGHT = {
-  accelTime: 1.2, // s — a firm but unhurried push-off
-  brakeTime: 1.5, // s — longer and gentler: a graceful arrival, no creep
-  durBase: 2.25, // s — leg duration = durBase + length / durRate, clamped
-  durRate: 150,
-  durMin: 3.0,
-  durMax: 3.9,
-  // world units along the path the view aims at. Far ahead on purpose: it
-  // averages out the route's S-bends, so the view glides (≤ ~9°/s) instead of
-  // yawing left-right with every bend
-  lookAhead: 170,
-  curveProbe: 7, // world units — curvature sampled over +/- this
+  depRun: 0.45, // x orbit radius: run along the orbit before turning onto the course
+  depOut: 1.7, // x orbit radius: length of the turn-out onto the course
+  hookRun: 3.0, // x orbit radius: from the approach fix to the settle point
+  hookIn: 6.0, // x orbit radius: where the hook starts, before the fix
+  burn: 300, // u/s^2 — the burn out of orbit
+  jumpAt: 330, // u — how far out the drive takes over from the burn
+  kJump: 8.5, // 1/s — exponential growth of the jump
+  kFar: 8, // 1/s — exponential decay on the way in...
+  kNear: 3.6, // 1/s — ...easing to this, gentler, rate for the last few radii
+  nearSpan: 4, // x orbit radius: where kFar hands over to kNear
+  frameFrom: 0.25, // x leg length: remaining distance at which the arrival framing starts to take over
+  frameBy: 0.3, // x orbit radius: ...and by which it has fully taken over
+  turnBack: 3.2, // s — the look back toward the sun at journey's end
+  minStart: 3, // u/s — a leg never starts slower than this (it would never start)
+  handover: 2.5, // u — remaining distance at which the parked orbit takes over
+  arriveAt: 0.55, // x orbit radius — remaining distance at which the stop counts as reached
+  cruiseAy: 0.045, // rad — in flight the destination sits a touch above centre
+  cruiseSlot: [0, -0.4, 12.5], // the ship's place in the frame in flight (NDC x, y, distance)
 };
 
-const TABLE = 600; // arc-length samples per leg
-const N = STOPS.length;
+const SAMPLES = 96; // arc-length samples per curve
 
 const clamp01 = (x) => Math.min(1, Math.max(0, x));
-// smootherstep and its derivative / integral (from 0): C2 ramps, so the
-// acceleration starts and ends at zero with no jerk spike
-const ss = (x) => x * x * x * (x * (x * 6 - 15) + 10);
-const ssD = (x) => 30 * x * x * (x - 1) * (x - 1);
-const ssI = (x) => x * x * x * x * (x * (x - 3) + 2.5);
-export const smootherstep = (x) => ss(clamp01(x));
+// smootherstep: C2 ramps, so blends start and end with no kick
+export const smootherstep = (x) => {
+  x = clamp01(x);
+  return x * x * x * (x * (x * 6 - 15) + 10);
+};
 
-// ---- per-leg arc-length tables ----
-export const LEGS = [];
-{
-  const a = new THREE.Vector3();
+/* ---- cubic Bezier with an arc-length table ---- */
+
+function makeCurve(p0, p1, p2, p3) {
+  const len = new Float64Array(SAMPLES + 1);
+  const a = p0.clone();
   const b = new THREE.Vector3();
-  for (let i = 0; i < N - 1; i++) {
-    const u0 = i / (N - 1);
-    const u1 = (i + 1) / (N - 1);
-    const us = new Float64Array(TABLE + 1);
-    const sd = new Float64Array(TABLE + 1);
-    ROUTE.getPoint(u0, a);
-    let acc = 0;
-    for (let k = 0; k <= TABLE; k++) {
-      const u = u0 + (u1 - u0) * (k / TABLE);
-      ROUTE.getPoint(u, b);
-      if (k > 0) acc += a.distanceTo(b);
-      us[k] = u;
-      sd[k] = acc;
-      a.copy(b);
-    }
-    const length = acc;
-    const duration = THREE.MathUtils.clamp(FLIGHT.durBase + length / FLIGHT.durRate, FLIGHT.durMin, FLIGHT.durMax);
-    const cruise = length / (duration - (FLIGHT.accelTime + FLIGHT.brakeTime) / 2);
-    LEGS.push({
-      from: i,
-      to: i + 1,
-      u0,
-      u1,
-      us,
-      sd,
-      length,
-      duration,
-      cruise, // top speed (world units / s)
-      accelPeak: (cruise * 1.875) / FLIGHT.accelTime, // smootherstep' peaks at 1.875
-      startTan: ROUTE.getTangent(u0, new THREE.Vector3()).normalize(),
-      endTan: ROUTE.getTangent(u1, new THREE.Vector3()).normalize(),
-    });
+  for (let i = 1; i <= SAMPLES; i++) {
+    bezier(p0, p1, p2, p3, i / SAMPLES, b);
+    len[i] = len[i - 1] + a.distanceTo(b);
+    a.copy(b);
   }
+  return { p0, p1, p2, p3, len, length: len[SAMPLES] };
 }
 
-function uAt(leg, s) {
-  const { sd, us } = leg;
+function bezier(p0, p1, p2, p3, t, out) {
+  const a = 1 - t;
+  return out
+    .set(0, 0, 0)
+    .addScaledVector(p0, a * a * a)
+    .addScaledVector(p1, 3 * a * a * t)
+    .addScaledVector(p2, 3 * a * t * t)
+    .addScaledVector(p3, t * t * t);
+}
+
+function bezierTangent(p0, p1, p2, p3, t, out) {
+  const a = 1 - t;
+  return out
+    .set(0, 0, 0)
+    .addScaledVector(p0, -3 * a * a)
+    .addScaledVector(p1, 3 * a * a - 6 * a * t)
+    .addScaledVector(p2, 6 * a * t - 3 * t * t)
+    .addScaledVector(p3, 3 * t * t)
+    .normalize();
+}
+
+// curve parameter at arc length d
+function paramAt(curve, d) {
+  const { len } = curve;
+  if (d <= 0) return 0;
+  if (d >= curve.length) return 1;
   let lo = 0;
-  let hi = TABLE;
+  let hi = SAMPLES;
   while (hi - lo > 1) {
     const mid = (lo + hi) >> 1;
-    if (sd[mid] <= s) lo = mid;
+    if (len[mid] <= d) lo = mid;
     else hi = mid;
   }
-  const f = (s - sd[lo]) / (sd[hi] - sd[lo] || 1);
-  return us[lo] + (us[hi] - us[lo]) * f;
+  return (lo + (d - len[lo]) / (len[hi] - len[lo] || 1)) / SAMPLES;
 }
 
-// point at distance s along the leg (straight extension past either end, so
-// look-ahead and curvature probes stay defined at the stops)
-export function legPoint(leg, s, out) {
-  if (s >= leg.length) return ROUTE.getPoint(leg.u1, out).addScaledVector(leg.endTan, s - leg.length);
-  if (s <= 0) return ROUTE.getPoint(leg.u0, out).addScaledVector(leg.startTan, s);
-  return ROUTE.getPoint(uAt(leg, s), out);
+/* ---- the leg ---- */
+
+// from: the stop being left, `theta` = where on its orbit the ship is, v0 =
+// how fast it is drifting; to: the stop being flown to.
+export function buildLeg(from, theta, v0, to) {
+  return buildLegFrom(from.pos(theta, new THREE.Vector3()), from.tangent(theta, new THREE.Vector3()), from, v0, to);
 }
 
-// distance / speed / acceleration along the leg at time tau
-export function legMotion(leg, tau, out) {
-  const ta = FLIGHT.accelTime;
-  const tb = FLIGHT.brakeTime;
-  const tc = leg.duration - ta - tb;
-  const V = leg.cruise;
-  if (tau <= 0) {
-    out.s = 0;
-    out.v = 0;
-    out.a = 0;
-  } else if (tau < ta) {
-    const x = tau / ta;
-    out.s = V * ta * ssI(x);
-    out.v = V * ss(x);
-    out.a = (V * ssD(x)) / ta;
-  } else if (tau < ta + tc) {
-    out.s = (V * ta) / 2 + V * (tau - ta);
-    out.v = V;
-    out.a = 0;
-  } else if (tau < leg.duration) {
-    const x = (tau - ta - tc) / tb;
-    out.s = (V * ta) / 2 + V * tc + V * tb * (x - ssI(x));
-    out.v = V * (1 - ss(x));
-    out.a = (-V * ssD(x)) / tb;
+// The same, from any position + direction of travel near `from` — which lets a
+// new leg start while the ship is still settling into orbit (a second scroll
+// before it has parked), straight from where it is.
+export function buildLegFrom(c0, t0, from, v0, to) {
+  const c1 = to.pos(to.theta0, new THREE.Vector3());
+  const deep = to.kind === "deep";
+
+  // the corner of the turn-out: a short run ahead along the orbit
+  const corner = c0.clone().addScaledVector(t0, from.rho * FLIGHT.depRun);
+  // the approach fix: where the course is aimed. The hook runs from here to
+  // the settle point, arriving along the orbit.
+  const t1 = new THREE.Vector3();
+  const fix = new THREE.Vector3();
+  if (deep) {
+    fix.copy(c1);
   } else {
-    out.s = leg.length;
-    out.v = 0;
-    out.a = 0;
+    to.tangent(to.theta0, t1);
+    fix.copy(c1).addScaledVector(t1, -to.rho * FLIGHT.hookRun);
   }
+  const course = fix.clone().sub(corner).normalize();
+  if (deep) {
+    t1.copy(course);
+    to.dir.copy(course); // the ship keeps coasting this way once it arrives
+  }
+
+  const depEnd = corner.clone().addScaledVector(course, from.rho * FLIGHT.depOut);
+  const hookStart = fix.clone().addScaledVector(course, -to.rho * FLIGHT.hookIn);
+
+  const out = makeCurve(
+    c0,
+    c0.clone().lerp(corner, 0.8),
+    depEnd.clone().lerp(corner, 0.75),
+    depEnd
+  );
+  const hook = makeCurve(
+    hookStart,
+    hookStart.clone().lerp(fix, 0.75),
+    c1.clone().lerp(fix, deep ? 0.5 : 0.72),
+    c1
+  );
+  const straight = depEnd.distanceTo(hookStart);
+  const length = out.length + straight + hook.length;
+
+  return {
+    from,
+    to,
+    out,
+    hook,
+    course,
+    depEnd,
+    straight,
+    length,
+    endTangent: t1,
+    // what the flight view centres on: the body ahead, or (heading out to
+    // deep space) a point far down the course
+    aim: deep ? c1.clone().addScaledVector(course, 1e5) : to.look,
+    vStart: Math.max(v0, FLIGHT.minStart),
+    vEnd: Math.max(to.driftSpeed, 0.4),
+    nearSpan: to.rho * FLIGHT.nearSpan,
+    arriveAt: Math.max(to.rho * FLIGHT.arriveAt, 30),
+  };
+}
+
+// point / unit tangent at distance s along the leg
+export function legPoint(leg, s, out) {
+  if (s <= leg.out.length) {
+    const c = leg.out;
+    return bezier(c.p0, c.p1, c.p2, c.p3, paramAt(c, s), out);
+  }
+  const d = s - leg.out.length;
+  if (d < leg.straight) return out.copy(leg.depEnd).addScaledVector(leg.course, d);
+  const c = leg.hook;
+  return bezier(c.p0, c.p1, c.p2, c.p3, paramAt(c, d - leg.straight), out);
+}
+
+export function legTangent(leg, s, out) {
+  if (s <= leg.out.length) {
+    const c = leg.out;
+    return bezierTangent(c.p0, c.p1, c.p2, c.p3, paramAt(c, s), out);
+  }
+  const d = s - leg.out.length;
+  if (d < leg.straight) return out.copy(leg.course);
+  const c = leg.hook;
+  const t = paramAt(c, d - leg.straight);
+  // the curve's own tangent degenerates exactly at its end
+  return t > 0.999 ? out.copy(leg.endTangent) : bezierTangent(c.p0, c.p1, c.p2, c.p3, t, out);
+}
+
+// the speed field (u/s) at distance s along the leg
+export function legSpeed(leg, s) {
+  const r = Math.max(leg.length - s, 0);
+  const j = FLIGHT.jumpAt;
+  const out =
+    Math.sqrt(leg.vStart * leg.vStart + 2 * FLIGHT.burn * s) + (FLIGHT.kJump * s * s * s) / (s * s + j * j);
+  const back =
+    leg.vEnd + FLIGHT.kNear * r + ((FLIGHT.kFar - FLIGHT.kNear) * r * r) / (r + leg.nearSpan);
+  // a rounded minimum of the two, so the changeover at top speed has no cusp
+  return 1 / Math.sqrt(1 / (out * out) + 1 / (back * back));
+}
+
+// advance s by dt along the speed field (two midpoint steps: exponential
+// growth/decay at ~10/s stays accurate even on a dropped frame)
+export function legAdvance(leg, s, dt) {
+  const h = dt / 2;
+  for (let i = 0; i < 2; i++) {
+    const mid = s + 0.5 * h * legSpeed(leg, s);
+    s += h * legSpeed(leg, Math.min(mid, leg.length));
+  }
+  return Math.min(s, leg.length);
+}
+
+// How far the view has let go of the departure framing (0 -> 1 over the
+// turn-out) and taken up the arrival framing (0 -> 1 on the way in). Both
+// are shaped to run evenly in TIME: the burn is a steady acceleration
+// (distance ~ t^2, hence the square root) and the approach decays
+// exponentially (so its clock is the logarithm of the distance left).
+export function legBlend(leg, s, out) {
+  out.dep = smootherstep(Math.sqrt(s / leg.out.length));
+  if (leg.to.kind === "deep") {
+    out.arr = 0; // the look back happens after arrival (see parkedPose)
+    return out;
+  }
+  const r = Math.max(leg.length - s, 1e-3);
+  const r0 = leg.length * FLIGHT.frameFrom;
+  const r1 = leg.to.rho * FLIGHT.frameBy;
+  out.arr = smootherstep(Math.log(r0 / r) / Math.log(r0 / r1));
   return out;
 }
 
-// the parked view direction at a stop (same pose the dwell uses)
-const _pp = new THREE.Vector3();
-const _pt = new THREE.Vector3();
-export function parkedDir(stop, regard, out) {
-  sampleJourney(scrollTargetFor(stop), _pp, _pt, regard);
-  return out.copy(_pt).sub(_pp).normalize();
-}
+/* ---- poses ---- */
 
-const _ahead = new THREE.Vector3();
-const _dep = new THREE.Vector3();
-const _arr = new THREE.Vector3();
-const _p0 = new THREE.Vector3();
-const _p1 = new THREE.Vector3();
+const _off = { ax: 0, ay: 0 };
+const _qa = new THREE.Quaternion();
+const _qb = new THREE.Quaternion();
+const _va = new THREE.Vector3();
+const _vb = new THREE.Vector3();
+const _blend = { dep: 0, arr: 0 };
 
-// position + view direction at time tau into the leg. The view aims
-// `lookAhead` along the path, blended from the departure framing (released
-// over the punch-out) into the arrival framing (taken up over the brake).
-export function legPose(leg, tau, s, regard, outPos, outDir) {
-  legPoint(leg, s, outPos);
-  legPoint(leg, s + FLIGHT.lookAhead, _ahead);
-  outDir.copy(_ahead).sub(outPos).normalize();
-  parkedDir(leg.from, regard, _dep);
-  parkedDir(leg.to, regard, _arr);
-  // a strong regard (portrait framing turns almost fully to each planet)
-  // means a bigger swing between stops: spread it over more of the flight
-  // — but never longer than the leg: a window that overhangs the start would
-  // already be part-way into the arrival framing at launch (a lurch)
-  const spread = 1 + Math.max(0, (regard ?? 0) - 0.3);
-  const depSpan = Math.min(leg.duration, FLIGHT.accelTime * 2.2 * spread);
-  const arrSpan = Math.min(leg.duration, FLIGHT.brakeTime * 2.0 * spread);
-  const wDep = 1 - smootherstep(tau / depSpan);
-  const wArr = smootherstep((tau - (leg.duration - arrSpan)) / arrSpan);
-  // spherical blends: a straight vector lerp between framings far apart
-  // (portrait: one planet on the left behind you, the next on the right
-  // ahead) sweeps unevenly, fastest mid-blend; slerp turns at an even rate
-  slerpDir(outDir, _dep, wDep);
-  slerpDir(outDir, _arr, wArr);
-  return outPos;
-}
-
-// rotate unit vector `a` a fraction t of the way to unit vector `b` (in place)
-const _perp = new THREE.Vector3();
-function slerpDir(a, b, t) {
-  if (t <= 0) return a;
-  if (t >= 1) return a.copy(b);
-  const cos = THREE.MathUtils.clamp(a.dot(b), -1, 1);
-  const theta = Math.acos(cos);
-  if (theta < 1e-4) return a;
-  _perp.copy(b).addScaledVector(a, -cos).normalize(); // b's part orthogonal to a
-  return a.multiplyScalar(Math.cos(theta * t)).addScaledVector(_perp, Math.sin(theta * t));
-}
-
-// centripetal acceleration vector at distance s moving at speed v (v^2 * k)
-export function legLateral(leg, s, v, out) {
-  const h = FLIGHT.curveProbe;
-  legPoint(leg, s - h, _p0);
-  legPoint(leg, s + h, _p1);
-  legPoint(leg, s, out);
-  // second difference / h^2 = curvature vector
-  return out.multiplyScalar(-2).add(_p0).add(_p1).multiplyScalar((v * v) / (h * h));
-}
-
-// where the HUD's progress value sits for a ship `frac` of the way along a
-// leg: strictly inside the travel window (so the page reads "travel" from the
-// first frame of a flight to the last), then the stop's dwell centre on arrival
-export function travelProgress(leg, frac, dwells) {
-  const a = dwells[leg.from].t1;
-  const b = dwells[leg.to].t0;
-  const eps = (b - a) * 1e-3;
-  return a + eps + (b - a - 2 * eps) * clamp01(frac);
-}
-
-// the stop whose dwell centre is nearest a progress value (rail teleports and
-// scroll targets are dwell centres)
-export function stopForProgress(t) {
-  let best = 0;
-  let bestD = Infinity;
-  for (let i = 0; i < N; i++) {
-    const d = Math.abs(scrollTargetFor(i) - t);
-    if (d < bestD) {
-      bestD = d;
-      best = i;
+// Camera + ship pose while parked at `stop`, `t` seconds after settling.
+// `residual` = distance still to run when the flight handed over (it decays
+// away at the flight's own rate, so the handover has no seam).
+export function parkedPose(stop, t, residual, lens, pose) {
+  const theta = driftAngle(stop, t) - (residual / stop.rho) * Math.exp(-FLIGHT.kNear * t);
+  stop.pos(theta, pose.pos);
+  stop.tangent(theta, pose.heading);
+  stopOffsets(stop, lens, _off);
+  composeView(pose.pos, stop.look, _off.ax, _off.ay, pose.quat);
+  slotFor(stop.shipNdc, lens, pose.slot);
+  if (stop.kind === "deep") {
+    // journey's end: arrive looking ahead, then turn slowly to look back at
+    // the sun and everything visited (the ship swings into the foreground)
+    const w = smootherstep(t / FLIGHT.turnBack);
+    if (w < 1) {
+      _va.copy(pose.pos).addScaledVector(pose.heading, 1e5);
+      composeView(pose.pos, _va, 0, FLIGHT.cruiseAy, _qa);
+      pose.quat.copy(_qa.slerp(pose.quat, w));
+      pose.slot.copy(slotFor(FLIGHT.cruiseSlot, lens, _va).lerp(pose.slot, w));
     }
   }
-  return best;
+  pose.theta = theta;
+  pose.speed =
+    stop.rho * ((stop.driftMax / stop.driftTau) * Math.exp(-t / stop.driftTau)) +
+    residual * FLIGHT.kNear * Math.exp(-FLIGHT.kNear * t);
+  return pose;
 }
+
+// Camera + ship pose at distance s along a leg. `start` = the pose the leg
+// was launched from (its view and ship slot are held, then released).
+export function flightPose(leg, s, start, lens, pose) {
+  legPoint(leg, s, pose.pos);
+  legTangent(leg, s, pose.heading);
+  legBlend(leg, s, _blend);
+
+  // view: from the frozen departure view, to the destination dead ahead, to
+  // the arrival framing
+  composeView(pose.pos, leg.aim, 0, FLIGHT.cruiseAy, _qa);
+  if (_blend.arr > 0) {
+    stopOffsets(leg.to, lens, _off);
+    composeView(pose.pos, leg.to.look, _off.ax, _off.ay, _qb);
+    _qa.slerp(_qb, _blend.arr);
+  }
+  pose.quat.copy(start.quat).slerp(_qa, _blend.dep);
+
+  // the ship's place in the frame, blended the same way
+  slotFor(FLIGHT.cruiseSlot, lens, _va);
+  if (_blend.arr > 0) _va.lerp(slotFor(leg.to.shipNdc, lens, _vb), _blend.arr);
+  pose.slot.copy(start.slot).lerp(_va, _blend.dep);
+
+  pose.speed = legSpeed(leg, s);
+  pose.dep = _blend.dep;
+  pose.arr = _blend.arr;
+  return pose;
+}
+
+export function makePose() {
+  return {
+    pos: new THREE.Vector3(),
+    quat: new THREE.Quaternion(),
+    slot: new THREE.Vector3(),
+    heading: new THREE.Vector3(),
+    speed: 0,
+    theta: 0,
+    dep: 0,
+    arr: 0,
+  };
+}
+
+export function copyPose(to, from) {
+  to.pos.copy(from.pos);
+  to.quat.copy(from.quat);
+  to.slot.copy(from.slot);
+  to.heading.copy(from.heading);
+  to.speed = from.speed;
+  to.theta = from.theta;
+  return to;
+}
+
+/* ---- frame clock ---- */
 
 // A steady frame clock. performance.now() deltas jitter by ~±1 ms around a
 // 4.2 ms (240 Hz) frame with main-thread scheduling, while the display shows

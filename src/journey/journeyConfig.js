@@ -1,52 +1,24 @@
-// journeyConfig.js — the scroll-driven space journey in one place.
+// journeyConfig.js — the journey's stops as the page sees them (labels,
+// accents, scroll windows), the shared per-frame flight state, and the
+// device/quality helpers.
 //
-// Designed for EPIC SCALE *AND* SMOOTHNESS. The camera parks close beside each
-// planet (park distance derived from its radius, so every world fills ~45% of
-// the screen height) and S-weaves gently across the lane between stops:
-// departure/approach control points are pulled toward the lane centre, so you
-// swing out of one planet's neighborhood, cruise the middle, and arc in beside
-// the next — banked turns, never a whip. Parked, the view is the path TANGENT
-// eased a few degrees toward the planet (REGARD). How each leg is FLOWN — a
-// timed S-curve along this route — lives in flight.js.
-// Verified offline by scripts/verify-route.mjs: every body clears its keep-out
-// by ≥1.4 units.
+// The geometry lives elsewhere: layout.js places the bodies and frames each
+// parking orbit, flight.js flies the legs between them (run
+// scripts/verify-route.mjs after changing either).
 //
-// Progress (0..1) maps onto this curve via alternating DWELL windows (camera
-// parked, content panel visible) and TRAVEL windows (flying the route).
+// Progress (0..1) is carved into alternating DWELL windows (parked at a stop,
+// content panel visible) and TRAVEL windows (flying a leg). Nothing scrolls
+// natively — the page steps through stops — but every overlay keys off this
+// one number.
 import * as THREE from "three";
-import { PLANETS, SUN_RADIUS } from "../scene/planets.config";
+import { PLANETS } from "../scene/planets.config";
+import { STOP_IDS } from "./layout";
+
+export { CAM_FOV, CAM_FOV_PORTRAIT } from "./layout";
 
 // ---- camera ----
-export const CAM_FOV = 58; // base field of view
-// portrait (phones): a taller view, so a parked planet fits whole in the band
-// above the info sheet instead of overflowing it
-export const CAM_FOV_PORTRAIT = 70;
-export const FOV_KICK = 7; // extra FOV at cruise speed (speed feel, not a zoom lurch)
-export const SCAN_MS = 1400; // planet-scan duration before the hologram materializes
-
-// ---- route geometry ----
-const LANE_Y = 6; // camera height = the planets' centre height, so each planet
-// sits at eye level (vertically centred) as you pass. The sun is still cleared
-// because the launch starts PAST it (z=-22) and the route only heads further out.
-const PARK_DIST = (r) => r * 3.2 + 8; // park this far in FRONT of a planet (Z)
-const PARK_SIDE = (r) => r * 1.75; // ...and this far toward the lane from its centre (X)
-const DEP_PULL = 0.4; // departure/approach control points pulled toward the lane centre
-const DEP_AHEAD = 40; // departure control point this far past the park (clamped to leg)
-const APP_AHEAD = 46; // approach control point this far before the next park (clamped)
-const LOOK_DIST = 60; // how far ahead the look target sits along the view direction
-const REGARD = 0.2; // how much the look eases toward a planet while parked (0..1)
-// portrait: the narrow view can't hold a planet 25-30° off-axis, so turn
-// (almost) fully toward it while parked — centred above the info sheet
-export const REGARD_PORTRAIT = 0.92;
-// gentle "piloting" weave — a slow side-to-side (and slight up/down) sway baked
-// into the lane so the camera banks through soft turns instead of flying
-// ruler-straight. Low amplitude + low frequency keeps the turn-rate ~13°/s.
-const WEAVE_X = 4;
-const WEAVE_FX = 0.8;
-const WEAVE_PX = 0.6;
-const WEAVE_Y = 2;
-const WEAVE_FY = 0.6;
-const WEAVE_PY = 2.0;
+export const FOV_KICK = 16; // extra field of view at full jump speed
+export const SCAN_MS = 1100; // planet-scan duration before the hologram materializes
 
 // ---- scroll weights (relative sizes of each scroll window) ----
 const HERO_DWELL = 5;
@@ -54,18 +26,29 @@ const PLANET_DWELL = 8;
 const OUTRO_DWELL = 7;
 const TRAVEL = 6;
 
-// ---- shared per-frame state (mutated by CameraRig, read by scene FX) ----
+// ---- shared per-frame state (written by CameraRig, read by the ship, the
+// effects, the HUD and the audio) ----
 export const journeyState = {
   speed: 0, // world units / s
-  warp: 0, // 0..1: speed as a fraction of this leg's cruise speed
-  thrust: 0, // 0..1: forward acceleration (punch-out)
-  brake: 0, // 0..1: deceleration (retro burn)
-  accel: 0, // signed acceleration along the path, / the leg's peak
-  lateral: 0, // signed turn acceleration (camera-right +), / ~max
+  warp: 0, // 0..1: how deep into the jump (0 below ~300 u/s, 1 above ~15,000)
+  thrust: 0, // 0..1: accelerating
+  brake: 0, // 0..1: decelerating
+  turn: 0, // signed yaw rate of the flight path (rad/s, + = turning left)
   bank: 0, // camera roll (rad)
-  u: 0,
-  dir: new THREE.Vector3(0, 0, -1),
+  flying: false,
+  stop: 0, // the stop the ship is parked at, or last left
+  dest: 0, // the stop the ship is heading for (= stop while parked)
+  remaining: 0, // world units still to fly on this leg
+  legLength: 1, // length of the current leg
+  dep: 0, // 0..1 through the turn-out of the current leg
+  arr: 0, // 0..1 through the arrival framing of the current leg
+  dir: new THREE.Vector3(0, 0, -1), // the ship's direction of travel
+  shipPos: new THREE.Vector3(),
+  shipQuat: new THREE.Quaternion(),
+  leg: null, // the leg being flown (flight.js), for the trajectory line
+  legS: 0, // distance flown along it
   snapTo: null,
+  pointer: { x: 0, y: 0 }, // mouse position, -1..1 (0,0 = centre)
 };
 
 export function requestSnap(t) {
@@ -76,66 +59,27 @@ export function requestSnap(t) {
 /* Stops                                                               */
 /* ------------------------------------------------------------------ */
 
-function v3(x, y, z) {
-  return new THREE.Vector3(x, y, z);
-}
-
-const LAST_Z = PLANETS[PLANETS.length - 1].position[2];
-
-// Every planet parks CLOSE BESIDE its world: PARK_DIST in front (Z) and
-// PARK_SIDE in from its centre toward the lane (X), both scaled by radius —
-// so big and small planets all fill ~45% of the screen height, framed to one
-// side (panel on the other).
-function planetStop(p) {
-  const sideSign = p.side === "left" ? -1 : 1;
-  return {
-    id: p.id,
-    kind: "planet",
-    label: p.name,
-    planet: p,
-    accent: p.accent,
-    side: p.side,
-    dwell: PLANET_DWELL,
-    cam: v3(
-      p.position[0] - sideSign * PARK_SIDE(p.radius),
-      LANE_Y,
-      p.position[2] + PARK_DIST(p.radius)
-    ),
-  };
-}
-
-export const STOPS = [
-  {
-    id: "hero",
-    kind: "hero",
-    label: "Launch",
-    accent: "#8fb7ff",
-    dwell: HERO_DWELL,
-    // launch from JUST OUTSIDE the sun, heading OUTWARD — the sun sits behind
-    // you and recedes (realistic heliocentric departure; no flying over it)
-    cam: v3(0, LANE_Y, -22),
-  },
-  ...PLANETS.map(planetStop),
-  {
-    id: "outro",
-    kind: "outro",
-    label: "Deep Space",
-    accent: "#9fc1ff",
-    dwell: OUTRO_DWELL,
-    cam: v3(0, LANE_Y, LAST_Z - 115),
-  },
-];
-
-// bake the gentle piloting weave into every stop's lane position (by index)
-STOPS.forEach((s, i) => {
-  s.cam.x += WEAVE_X * Math.sin(i * WEAVE_FX + WEAVE_PX);
-  s.cam.y += WEAVE_Y * Math.sin(i * WEAVE_FY + WEAVE_PY);
+const planetStop = (p) => ({
+  id: p.id,
+  kind: "planet",
+  label: p.name,
+  planet: p,
+  accent: p.accent,
+  side: p.side,
+  dwell: PLANET_DWELL,
 });
 
-const N = STOPS.length;
+export const STOPS = [
+  { id: "hero", kind: "hero", label: "Launch", accent: "#8fb7ff", dwell: HERO_DWELL },
+  ...PLANETS.map(planetStop),
+  { id: "outro", kind: "outro", label: "Deep Space", accent: "#9fc1ff", dwell: OUTRO_DWELL },
+];
 
-// planet center per stop index (null for hero/outro) — used for the regard bias
-const STOP_CENTER = STOPS.map((s) => (s.kind === "planet" ? v3(...s.planet.position) : null));
+if (import.meta.env?.DEV && STOPS.some((s, i) => s.id !== STOP_IDS[i])) {
+  console.error("journeyConfig: STOPS and layout.js disagree on the route order");
+}
+
+const N = STOPS.length;
 
 /* ------------------------------------------------------------------ */
 /* Scroll windows                                                      */
@@ -173,97 +117,29 @@ export function phaseAt(t) {
   return { index: N - 1, phase: "dwell", p: 1 };
 }
 
-/* ------------------------------------------------------------------ */
-/* The route — close parks joined by a gentle S-weave                  */
-/* ------------------------------------------------------------------ */
-
-const ROUTE_MARGIN = 3;
-
-// keep-out spheres (camera must stay this far off a body's centre) — shared
-// with CameraRig's pushOut floor via keepFor.
-export const keepFor = (r) => r * 1.9 + 2.5;
-export const SUN_KEEP = SUN_RADIUS + 6;
-
-const CLEAR_BODIES = [
-  ...PLANETS.map((p) => ({ c: v3(...p.position), keep: keepFor(p.radius) })),
-  { c: v3(0, 0, 0), keep: SUN_KEEP },
-];
-
-function clearPoint(m) {
-  for (const b of CLEAR_BODIES) {
-    const away = m.clone().sub(b.c);
-    const d = away.length();
-    const min = b.keep + ROUTE_MARGIN;
-    if (d > 1e-3 && d < min) m.copy(b.c).addScaledVector(away.multiplyScalar(1 / d), min);
-  }
-  return m;
+// where the HUD's progress value sits for a ship `frac` of the way through a
+// leg: strictly inside the travel window (so the page reads "travel" from the
+// first frame of a flight to the last)
+export function travelProgress(from, frac) {
+  const a = DWELLS[from].t1;
+  const b = DWELLS[from + 1].t0;
+  const eps = (b - a) * 1e-3;
+  return a + eps + (b - a - 2 * eps) * THREE.MathUtils.clamp(frac, 0, 1);
 }
 
-// Control points per leg: park -> departure -> mid -> approach -> next park.
-// dep/app are pulled toward the lane centre (DEP_PULL) so the route swings out
-// of one planet's neighborhood and arcs in beside the next. Their forward
-// offsets are clamped to fractions of the leg so short legs (hero -> first
-// planet) can never produce out-of-order control points (a doubled-back curve
-// would mean a tangent flip = view whip).
-const ctrlPos = [];
-for (let i = 0; i < N - 1; i++) {
-  const a = STOPS[i].cam;
-  const b = STOPS[i + 1].cam;
-  const legDz = a.z - b.z; // always positive (the route heads -Z)
-  const depA = Math.min(DEP_AHEAD, legDz * 0.28);
-  const appA = Math.min(APP_AHEAD, legDz * 0.32);
-  const dep = clearPoint(v3(a.x * DEP_PULL, (a.y + LANE_Y) / 2, a.z - depA));
-  const app = clearPoint(v3(b.x * DEP_PULL, (b.y + LANE_Y) / 2, b.z + appA));
-  const mid = clearPoint(dep.clone().lerp(app, 0.5));
-  ctrlPos.push(a, dep, mid, app);
-}
-ctrlPos.push(STOPS[N - 1].cam);
-
-const posCurve = new THREE.CatmullRomCurve3(ctrlPos, false, "centripetal");
-// the whole route; stop i sits at u = i / (STOPS.length - 1)
-export const ROUTE = posCurve;
-
-function easeInOutCubic(p) {
-  return p < 0.5 ? 4 * p * p * p : 1 - Math.pow(-2 * p + 2, 3) / 2;
-}
-function smooth01(x) {
-  x = THREE.MathUtils.clamp(x, 0, 1);
-  return x * x * (3 - 2 * x);
-}
-
-const _tan = new THREE.Vector3();
-const _toP = new THREE.Vector3();
-const RAMP_U = 0.45 / (N - 1); // how far into a leg the regard-bias releases
-
-// Map raw scroll (0..1) to camera pose. Orientation = path tangent (look where
-// you're going), eased toward the planet while parked by `regard` (a few
-// degrees on wide screens; see REGARD_PORTRAIT). Writes into outPos/outTarget;
-// returns phase info ({ index, phase, p, u }).
-export function sampleJourney(t, outPos, outTarget, regard = REGARD) {
-  const ph = phaseAt(t);
-  const u =
-    ph.phase === "dwell"
-      ? ph.index / (N - 1)
-      : (ph.index + easeInOutCubic(THREE.MathUtils.clamp(ph.p, 0, 1))) / (N - 1);
-
-  posCurve.getPoint(u, outPos);
-  posCurve.getTangent(u, _tan).normalize();
-
-  // regard bias: full while parked at a planet, smoothly released into travel
-  const nearest = Math.round(u * (N - 1));
-  const center = STOP_CENTER[nearest];
-  if (center) {
-    const du = Math.abs(u - nearest / (N - 1));
-    const ease = smooth01((RAMP_U - du) / RAMP_U);
-    if (ease > 0) {
-      _toP.copy(center).sub(outPos).normalize();
-      _tan.lerp(_toP, regard * ease).normalize();
+// the stop whose dwell centre is nearest a progress value (rail teleports and
+// scroll targets are dwell centres)
+export function stopForProgress(t) {
+  let best = 0;
+  let bestD = Infinity;
+  for (let i = 0; i < N; i++) {
+    const d = Math.abs(scrollTargetFor(i) - t);
+    if (d < bestD) {
+      bestD = d;
+      best = i;
     }
   }
-
-  outTarget.copy(outPos).addScaledVector(_tan, LOOK_DIST);
-  ph.u = u;
-  return ph;
+  return best;
 }
 
 /* ------------------------------------------------------------------ */

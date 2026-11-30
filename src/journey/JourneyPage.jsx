@@ -11,7 +11,7 @@
 //   progress — the TARGET stop (where the finger pointed)
 //   flightMV — where the SHIP actually is (written by CameraRig, speed-capped)
 // All overlays follow flightMV, so content only appears once the rocket arrives.
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, useMotionValue, useMotionValueEvent } from "framer-motion";
 import JourneyCanvas from "./JourneyCanvas";
 import {
@@ -26,6 +26,7 @@ import {
 import Hero from "../ui/Hero";
 import StopPanel from "../ui/StopPanel";
 import PlanetReticle from "../ui/PlanetReticle";
+import FlightHud from "../ui/FlightHud";
 import ProgressRail from "../ui/ProgressRail";
 import ScrollCue from "../ui/ScrollCue";
 import Outro from "../ui/Outro";
@@ -37,6 +38,29 @@ import { playArrival, playDepart, playScan } from "../audio/spaceAudio";
 import { predecodePanelImages } from "../data/predecodeImages";
 
 const PLANET_STOPS = STOPS.filter((s) => s.kind === "planet");
+
+// stable MotionValues for the canvas to write and the DOM overlays to follow
+function useHud() {
+  const body = {
+    x: useMotionValue(0),
+    y: useMotionValue(0),
+    a: useMotionValue(1),
+    b: useMotionValue(1),
+    rot: useMotionValue(0),
+    alpha: useMotionValue(0),
+  };
+  const target = {
+    x: useMotionValue(0),
+    y: useMotionValue(0),
+    off: useMotionValue(0),
+    bearing: useMotionValue(0),
+    alpha: useMotionValue(0),
+  };
+  // journey's end: one mark per body (the sun, then the six planets) —
+  // plain numbers, applied by FlightHud's own frame loop
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- MotionValues are stable for the component's life
+  return useMemo(() => ({ body, target, family: [null, ...PLANET_STOPS].map(() => ({ x: 0, y: 0, alpha: 0 })) }), []);
+}
 const LAST = STOPS.length - 1;
 const clampIdx = (i) => Math.max(0, Math.min(LAST, i));
 
@@ -49,8 +73,11 @@ export default function JourneyPage() {
 
   // boot phase: the terminal covers the (mounted, hidden) 3D scene until the
   // user "jacks in" and we reveal space. Journey input is disabled until live.
-  const [live, setLive] = useState(false);
-  const liveRef = useRef(false);
+  // (dev only: ?skipboot jumps straight into the scene)
+  const [live, setLive] = useState(
+    () => import.meta.env.DEV && new URLSearchParams(window.location.search).has("skipboot")
+  );
+  const liveRef = useRef(live);
   useEffect(predecodePanelImages, []);
   // CPU-rendered WebGL: tell the CSS to drop per-frame compositor effects
   useEffect(() => {
@@ -61,12 +88,9 @@ export default function JourneyPage() {
     setLive(true);
   };
 
-  // reticle screen-space tracking (written from inside the canvas every frame)
-  const rx = useMotionValue(0);
-  const ry = useMotionValue(0);
-  const rr = useMotionValue(0);
-  const ra = useMotionValue(0);
-  const reticle = useMemo(() => ({ x: rx, y: ry, r: rr, a: ra }), [rx, ry, rr, ra]);
+  // HUD screen-space tracking (written from inside the canvas every frame):
+  // the outline of the world you're at, and the point you're heading for next
+  const hud = useHud();
 
   // coarse stop/phase state, derived from the SHIP's position
   const [active, setActive] = useState(() => phaseAt(0));
@@ -106,6 +130,15 @@ export default function JourneyPage() {
     requestSnap(scrollTargetFor(t)); // tells CameraRig to jump, not fly
     progress.set(scrollTargetFor(t));
   };
+
+  // Stable handles for the overlays that never need to re-render with the
+  // page (the end-of-journey dossier is a big tree, and a re-render lands at
+  // the worst moment: just as the ship arrives, still moving).
+  const nav = useRef(null);
+  useEffect(() => {
+    nav.current = { teleportTo };
+  });
+  const returnToLaunch = useCallback(() => nav.current.teleportTo(0), []);
 
   // track arrival from the ship's actual position (for input gating)
   useEffect(() => {
@@ -233,8 +266,7 @@ export default function JourneyPage() {
           flightMV={flightMV}
           speedMV={speedMV}
           warpMV={warpMV}
-          activeIndex={active.phase === "dwell" ? active.index : -1}
-          reticle={reticle}
+          hud={hud}
         />
       </div>
 
@@ -242,13 +274,15 @@ export default function JourneyPage() {
       <div aria-hidden="true" className="absolute inset-0 z-10 pointer-events-none hud-vignette" />
       <div aria-hidden="true" className="absolute inset-0 z-10 pointer-events-none hud-scanlines" />
 
-      {/* lock-on reticle + scan sweep around the active planet */}
+      {/* lock-on ring + scan sweep around the world you've arrived at */}
       <PlanetReticle
-        reticle={reticle}
+        body={hud.body}
         accent={activeStop.accent}
         label={activeStop.label}
         scanning={scan.phase === "scanning"}
       />
+      {/* next-destination marker + telemetry */}
+      {live && <FlightHud hud={hud} />}
 
       {/* quest progress, top-center */}
       <FragmentMeter recovered={recovered} total={PLANET_STOPS.length} accents={planetAccents} />
@@ -266,7 +300,7 @@ export default function JourneyPage() {
           />
         )}
       </AnimatePresence>
-      <Outro progress={flightMV} onReturn={() => teleportTo(0)} />
+      <Outro progress={flightMV} onReturn={returnToLaunch} />
 
       {/* cockpit chrome */}
       <ProgressRail progress={flightMV} active={active} onJump={teleportTo} recovered={recovered} />

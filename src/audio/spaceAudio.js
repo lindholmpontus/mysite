@@ -100,7 +100,8 @@ function tick(t = 0) {
   raf = requestAnimationFrame(tick);
   if (t - lastTick < TICK_MS || ctx.state !== "running") return;
   lastTick = t;
-  const warp = journeyState.warp || 0;
+  // how hard the engines are working: the jump, or the burn out of orbit
+  const warp = Math.max(journeyState.warp || 0, (journeyState.thrust || 0) * 0.6);
   if (Math.abs(warp - lastWarp) < 0.002) return;
   lastWarp = warp;
   const now = ctx.currentTime;

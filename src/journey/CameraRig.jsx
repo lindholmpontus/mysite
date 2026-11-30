@@ -1,103 +1,155 @@
-// CameraRig.jsx — the only thing that moves the camera. A small state machine:
-// PARKED at a stop, or FLYING a leg (see flight.js — a timed S-curve along
-// the route, analytic and C2-smooth). A new scroll target launches the flight
-// on the very next frame (no dead time); a rail click teleports. On top of
-// the pose it banks a few degrees into the path's curvature, widens the FOV
-// gently with speed, and drifts while parked. Deliberately calm: no shake, no
-// zoom punch, no big rolls — a gliding camera. Publishes everything to
-// `journeyState` + MotionValues for the HUD, ship and effects.
+// CameraRig.jsx — the only thing that moves the camera and the ship. A small
+// state machine: PARKED in orbit at a stop (drifting slowly along it), or
+// FLYING a leg (flight.js — built at the moment of departure from wherever
+// the ship is on its orbit). A new scroll target launches the flight on the
+// very next frame; a rail click teleports.
+//
+// flight.js supplies the base pose: where the camera is, how the view is
+// composed, where the ship sits in the frame and which way it is travelling.
+// On top of that this adds what makes it feel flown: the ship banks into its
+// turns, surges ahead under thrust and settles back while braking, the view
+// widens with speed and trembles under the drive, and the mouse nudges the
+// ship around the frame. Everything is published to `journeyState` +
+// MotionValues for the ship, the effects and the HUD.
 /* eslint-disable react-hooks/immutability -- intentional per-frame mutation of camera + shared journey singletons */
-import { useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import {
-  sampleJourney,
   journeyState,
-  keepFor,
-  SUN_KEEP,
-  CAM_FOV,
-  CAM_FOV_PORTRAIT,
-  REGARD_PORTRAIT,
   FOV_KICK,
-  DWELLS,
   scrollTargetFor,
-} from "./journeyConfig";
-import {
-  LEGS,
-  FLIGHT,
-  legMotion,
-  legPose,
-  legPoint,
-  legLateral,
-  travelProgress,
   stopForProgress,
-  smootherstep,
+  travelProgress,
+} from "./journeyConfig";
+import { makeLens, stopsFor, UP } from "./layout";
+import {
+  FLIGHT,
+  buildLeg,
+  buildLegFrom,
+  legAdvance,
+  parkedPose,
+  flightPose,
+  makePose,
+  copyPose,
   createSteadyClock,
+  smootherstep,
 } from "./flight";
-import { PLANETS } from "../scene/planets.config";
 
-const LOOK_DIST = 60;
-const BANK_PER_ACCEL = 0.0016; // rad of roll per unit of lateral acceleration
-const BANK_MAX = 0.07; // ~4°: a hint of a banked turn, never a tilting horizon
-const CALM_IN = 1.6; // s — idle drift fades in after arrival
-const CALM_OUT = 0.7; // s — ...and out on departure
-
-// keep-out spheres (same keepFor the route is baked with) — a silent safety
-// floor; the route itself already clears every body
-const BODIES = [
-  ...PLANETS.map((p) => ({ c: new THREE.Vector3(...p.position), keep: keepFor(p.radius) })),
-  { c: new THREE.Vector3(0, 0, 0), keep: SUN_KEEP },
-];
+const TYPICAL_LEG = 3.3; // s — only used to place the ship on the progress rail
+const SHIP_BANK = 0.5; // rad of ship roll per rad/s of turn...
+const SHIP_BANK_MAX = 0.72; // ...up to ~41 degrees
+const CAM_BANK = 0.07; // the camera rolls a little with it...
+const CAM_BANK_MAX = 0.085; // ...never more than ~5 degrees: a banked turn, not a tilting horizon
+const STEER = { x: 1.5, y: 0.85, view: 0.035, roll: 0.3 }; // how far the mouse moves the ship / turns the view
 
 // reusable temporaries (no per-frame allocations)
-const _pos = new THREE.Vector3();
-const _dir = new THREE.Vector3();
-const _tgt = new THREE.Vector3();
-const _lat = new THREE.Vector3();
-const _right = new THREE.Vector3();
-const _lookT = new THREE.Vector3();
-const _next = new THREE.Vector3();
-const _av = new THREE.Vector3();
-const _motion = { s: 0, v: 0, a: 0 };
+const _m = new THREE.Matrix4();
+const _q = new THREE.Quaternion();
+const _v = new THREE.Vector3();
+const _cross = new THREE.Vector3();
+const ZERO = new THREE.Vector3();
+const AXIS_X = new THREE.Vector3(1, 0, 0);
+const AXIS_Y = new THREE.Vector3(0, 1, 0);
+const AXIS_Z = new THREE.Vector3(0, 0, 1);
 
-function pushOut(v) {
-  for (let i = 0; i < BODIES.length; i++) {
-    const b = BODIES[i];
-    _av.copy(v).sub(b.c);
-    const d = _av.length();
-    if (d > 1e-3 && d < b.keep) v.addScaledVector(_av, (b.keep - d) / d);
-  }
-}
-
+const clamp = THREE.MathUtils.clamp;
 // the HUD's progress value while parked (launch reads 0: hero fully shown)
 const parkedProgress = (stop) => (stop === 0 ? 0 : scrollTargetFor(stop));
 
 export default function CameraRig({ progress, flightMV, speedMV, warpMV }) {
-  const { camera } = useThree();
+  const { camera, gl, scene } = useThree();
   const steady = useMemo(() => createSteadyClock(), []);
   const sm = useRef(null);
   if (sm.current === null) {
     sm.current = {
       mode: "parked",
       stop: stopForProgress(progress.get()),
+      since: 0, // s since settling at this stop
+      residual: 0, // distance still to run when the last flight handed over
       leg: null,
-      tau: 0,
-      calm: 1,
-      calm0: 1,
-      sinceArrive: Infinity,
-      roll: 0,
-      fov: CAM_FOV,
+      s: 0, // distance flown along the leg
+      tFlight: 0,
+      start: makePose(),
+      pose: makePose(),
+      aspect: 0,
+      lens: null,
+      prevSpeed: 0,
+      prevHeading: new THREE.Vector3(),
+      hasHeading: false,
+      drive: 0, // smoothed signed acceleration, -1..1
+      turn: 0, // smoothed yaw rate of the path (rad/s)
+      camRoll: 0,
+      shipRoll: 0,
+      fov: 0,
+      lookX: 0,
+      lookY: 0,
+      frozen: false,
     };
   }
 
-  // priority -2: runs before the rocket/streaks (-1), so they always read
-  // THIS frame's camera transform (a rigidly-attached ship can't lag a frame)
-  useFrame((r3f, delta) => {
-    const dt = THREE.MathUtils.clamp(steady(delta), 1e-4, 1 / 30);
+  // the mouse nudges the ship (fine pointers only: a finger is the scroll input)
+  useEffect(() => {
+    if (!window.matchMedia?.("(pointer: fine)").matches) return;
+    const onMove = (e) => {
+      journeyState.pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+      journeyState.pointer.y = 1 - (e.clientY / window.innerHeight) * 2;
+    };
+    const onLeave = () => {
+      journeyState.pointer.x = 0;
+      journeyState.pointer.y = 0;
+    };
+    window.addEventListener("pointermove", onMove, { passive: true });
+    document.documentElement.addEventListener("pointerleave", onLeave);
+    return () => {
+      window.removeEventListener("pointermove", onMove);
+      document.documentElement.removeEventListener("pointerleave", onLeave);
+    };
+  }, []);
+
+  // dev-only handle for posing the flight from the console (and for the
+  // screenshot checks): __flight.park(stop, seconds), __flight.at(fromStop,
+  // seconds into the leg), __flight.freeze(bool)
+  useEffect(() => {
+    if (!import.meta.env.DEV) return;
     const s = sm.current;
-    const portrait = camera.aspect < 0.85;
-    const regard = portrait ? REGARD_PORTRAIT : undefined;
+    const stops = () => stopsFor(s.lens?.portrait);
+    window.__flight = {
+      state: s,
+      shared: journeyState,
+      three: { camera, gl, scene },
+      freeze: (on = true) => (s.frozen = on),
+      park: (stop, since = 0) => {
+        Object.assign(s, { mode: "parked", stop, since, residual: 0, leg: null, hasHeading: false });
+        progress.set(scrollTargetFor(stop));
+      },
+      at: (from, seconds) => {
+        const st = stops();
+        parkedPose(st[from], 0, 0, s.lens, s.start);
+        const leg = buildLeg(st[from], s.start.theta, s.start.speed, st[from + 1]);
+        let d = 0;
+        for (let t = 0; t < seconds; t += 1 / 240) d = legAdvance(leg, d, 1 / 240);
+        Object.assign(s, { mode: "flying", stop: from, leg, s: d, tFlight: seconds, hasHeading: false });
+        progress.set(scrollTargetFor(from + 1));
+      },
+    };
+    return () => delete window.__flight;
+  }, [progress, camera, gl, scene]);
+
+  // priority -2: runs before the ship and the effects (-1), so they always
+  // read THIS frame's pose
+  useFrame((r3f, delta) => {
+    const s = sm.current;
+    const dt = clamp(steady(delta), 1e-4, 1 / 30);
+    const step = s.frozen ? 0 : dt;
     const time = r3f.clock.elapsedTime;
+    if (camera.aspect !== s.aspect) {
+      s.aspect = camera.aspect;
+      s.lens = makeLens(camera.aspect);
+      if (!s.fov) s.fov = s.lens.fov;
+    }
+    const lens = s.lens;
+    const stops = stopsFor(lens.portrait);
 
     // 0) teleport request (progress-rail click): park there instantly
     if (journeyState.snapTo !== null) {
@@ -105,107 +157,163 @@ export default function CameraRig({ progress, flightMV, speedMV, warpMV }) {
       journeyState.snapTo = null;
       s.mode = "parked";
       s.leg = null;
-      s.calm = 1;
-      s.sinceArrive = Infinity;
+      s.residual = 0;
+      // deep space: skip the look-back turn, you asked to be there
+      s.since = stops[s.stop].kind === "deep" ? 1e3 : 0;
+      s.hasHeading = false;
     }
 
     // 1) launch: the scroll target moved past our stop -> fly the next leg,
     // starting THIS frame (the journey is one-way; backward = teleport)
     const target = stopForProgress(progress.get());
-    if (s.mode === "parked" && target > s.stop) {
+    if (s.mode === "parked" && target > s.stop && !s.frozen) {
+      parkedPose(stops[s.stop], s.since, s.residual, lens, s.start);
+      s.leg = buildLeg(stops[s.stop], s.start.theta, s.start.speed, stops[s.stop + 1]);
       s.mode = "flying";
-      s.leg = LEGS[s.stop];
-      s.tau = 0;
-      s.calm0 = s.calm;
+      s.s = 0;
+      s.tFlight = 0;
+    } else if (
+      s.mode === "flying" &&
+      !s.frozen &&
+      target > s.leg.to.index &&
+      s.leg.length - s.s <= s.leg.arriveAt
+    ) {
+      // ...or it moved on while the ship was still settling into orbit at a
+      // stop it had reached: don't make them wait for it to park — peel away
+      // from right here, at the speed it is doing
+      const here = s.leg.to;
+      copyPose(s.start, s.pose);
+      s.leg = buildLegFrom(s.pose.pos.clone(), s.pose.heading.clone(), here, s.pose.speed, stops[here.index + 1]);
+      s.stop = here.index;
+      s.s = 0;
+      s.tFlight = 0;
     }
 
-    // 2) advance the flight; arrival parks exactly on the next stop's pose
+    // 2) advance: the flight hands over to the parking orbit a few units out
     if (s.mode === "flying") {
-      s.tau += dt;
-      if (s.tau >= s.leg.duration) {
-        s.stop = s.leg.to;
+      s.s = legAdvance(s.leg, s.s, step);
+      s.tFlight += step;
+      const remaining = s.leg.length - s.s;
+      if (remaining <= FLIGHT.handover && !s.frozen) {
+        s.stop = s.leg.to.index;
         s.mode = "parked";
+        s.residual = remaining;
+        s.since = 0;
         s.leg = null;
-        s.sinceArrive = 0;
       }
     } else {
-      s.sinceArrive += dt;
+      s.since += step;
     }
 
-    // 3) pose
-    let v = 0;
-    let a = 0;
-    let frac = 0;
+    // 3) base pose
+    const pose = s.pose;
     const leg = s.leg;
-    if (leg) {
-      legMotion(leg, s.tau, _motion);
-      v = _motion.v;
-      a = _motion.a;
-      frac = _motion.s / leg.length;
-      legPose(leg, s.tau, _motion.s, regard, _pos, _dir);
-      legLateral(leg, _motion.s, v, _lat);
-      legPoint(leg, _motion.s + 0.5, _next);
-      journeyState.dir.copy(_next).sub(_pos).normalize();
-      s.calm = s.calm0 * (1 - smootherstep(s.tau / CALM_OUT));
-    } else {
-      sampleJourney(scrollTargetFor(s.stop), _pos, _tgt, regard);
-      _dir.copy(_tgt).sub(_pos).normalize();
-      _lat.set(0, 0, 0);
-      s.calm = s.sinceArrive === Infinity ? 1 : smootherstep(s.sinceArrive / CALM_IN);
+    if (leg) flightPose(leg, s.s, s.start, lens, pose);
+    else parkedPose(stops[s.stop], s.since, s.residual, lens, pose);
+    const v = pose.speed;
+    const remaining = leg ? leg.length - s.s : 0;
+
+    // 4) how it is being flown: drive (signed acceleration, scaled so both a
+    // burn from rest and an exponential jump read as "full"), and turn rate
+    const k = (rate) => 1 - Math.exp(-rate * dt);
+    if (step > 0) {
+      const accel = (v - s.prevSpeed) / step;
+      const drive = leg ? clamp(accel / ((v + 80) * 6), -1, 1) : 0;
+      s.drive += (drive - s.drive) * k(9);
+      let yaw = 0;
+      if (s.hasHeading) {
+        _cross.crossVectors(s.prevHeading, pose.heading);
+        yaw = Math.asin(clamp(_cross.dot(UP), -1, 1)) / step;
+      }
+      s.turn += (yaw - s.turn) * k(7);
+      s.prevHeading.copy(pose.heading);
+      s.hasHeading = true;
     }
+    s.prevSpeed = v;
+    const thrust = Math.max(0, s.drive);
+    const brake = Math.max(0, -s.drive);
+    // 0 below ~300 u/s, 1 above ~15,000: how deep into the jump
+    const warp = smootherstep((Math.log10(Math.max(v, 1)) - 2.5) / 1.7);
 
-    // idle drift while parked, so orbit shots feel alive (continuous: it
-    // eases out on departure and back in after arrival)
-    _pos.x += Math.sin(time * 0.21) * 0.5 * s.calm;
-    _pos.y += Math.sin(time * 0.16 + 2.1) * 0.35 * s.calm;
-    pushOut(_pos);
+    // 5) the mouse: eased, and let go of entirely at jump speed
+    const steer = 1 - warp;
+    s.lookX += (journeyState.pointer.x * steer - s.lookX) * k(3.5);
+    s.lookY += (journeyState.pointer.y * steer - s.lookY) * k(3.5);
 
-    camera.position.copy(_pos);
-    const accelPeak = leg ? leg.accelPeak : 1;
-    const thrust = leg ? Math.max(0, a) / accelPeak : 0;
+    // 6) the ship: its slot in the frame (from the un-nudged view, so it
+    // moves against the scene), plus surge / slide / steering...
+    const shipRollTarget = clamp(s.turn * SHIP_BANK, -SHIP_BANK_MAX, SHIP_BANK_MAX) - s.lookX * STEER.roll;
+    s.shipRoll += (shipRollTarget - s.shipRoll) * k(4.5);
+    _v.copy(pose.slot);
+    _v.x += s.lookX * STEER.x - clamp(s.turn * 0.55, -1.3, 1.3);
+    _v.y += s.lookY * STEER.y + Math.sin(time * 1.3) * 0.1;
+    _v.z += -thrust * 1.5 + brake * 1.1 + warp * 1.4;
+    journeyState.shipPos.copy(_v.applyQuaternion(pose.quat).add(pose.pos));
+    // ...and its attitude: nose along the direction of travel, banked into
+    // the turn, nose up a touch under thrust and down while braking
+    _m.lookAt(ZERO, pose.heading, UP);
+    journeyState.shipQuat
+      .setFromRotationMatrix(_m)
+      .multiply(_q.setFromAxisAngle(AXIS_Y, -s.lookX * 0.12))
+      .multiply(_q.setFromAxisAngle(AXIS_X, (thrust - brake) * 0.035 + s.lookY * 0.08))
+      .multiply(_q.setFromAxisAngle(AXIS_Z, s.shipRoll));
 
-    // 4) orientation: look along the blended flight direction
-    _tgt.copy(_pos).addScaledVector(_dir, LOOK_DIST);
-    camera.up.set(0, 1, 0);
-    if (portrait) {
-      // aim below the focus so the planet rides up into the top half, clear
-      // of the info sheet
-      _lookT.copy(_tgt);
-      _lookT.y -= 0.34 * LOOK_DIST;
-      camera.lookAt(_lookT);
-    } else {
-      camera.lookAt(_tgt);
-    }
+    // 7) the camera: the composed view, turned a little toward the mouse,
+    // rolled a little into the turn, trembling under the drive
+    const camRollTarget = clamp(s.turn * CAM_BANK, -CAM_BANK_MAX, CAM_BANK_MAX);
+    s.camRoll += (camRollTarget - s.camRoll) * k(3);
+    const shake = thrust * 0.0026 + warp * 0.0011;
+    camera.position.copy(pose.pos);
+    camera.quaternion
+      .copy(pose.quat)
+      .multiply(
+        _q.setFromAxisAngle(
+          AXIS_Y,
+          -s.lookX * STEER.view + shake * (Math.sin(time * 61) + 0.6 * Math.sin(time * 97 + 1.3))
+        )
+      )
+      .multiply(
+        _q.setFromAxisAngle(
+          AXIS_X,
+          s.lookY * STEER.view * 0.7 + shake * (Math.sin(time * 71 + 2.1) + 0.6 * Math.sin(time * 113))
+        )
+      )
+      .multiply(_q.setFromAxisAngle(AXIS_Z, s.camRoll));
 
-    // 5) bank into the turn: roll toward the path's centripetal acceleration
-    _right.set(1, 0, 0).applyQuaternion(camera.quaternion);
-    const latR = _lat.dot(_right);
-    const bankTarget = THREE.MathUtils.clamp(-latR * BANK_PER_ACCEL, -BANK_MAX, BANK_MAX);
-    s.roll += (bankTarget - s.roll) * (1 - Math.exp(-2.5 * dt));
-    camera.rotateZ(s.roll);
-
-    // 6) FOV widens gently with speed
-    const warp = leg ? v / leg.cruise : 0;
-    const base = portrait ? CAM_FOV_PORTRAIT : CAM_FOV;
-    const fovTarget = base + FOV_KICK * smootherstep(warp);
-    s.fov += (fovTarget - s.fov) * (1 - Math.exp(-5 * dt));
+    // 8) the lens widens with speed
+    const fovTarget = lens.fov + FOV_KICK * warp * (lens.portrait ? 0.6 : 1);
+    s.fov += (fovTarget - s.fov) * k(6);
     if (Math.abs(camera.fov - s.fov) > 0.01) {
       camera.fov = s.fov;
       camera.updateProjectionMatrix();
     }
 
-    // 7) publish — flightMV is the ship's REAL place in the journey: inside the
-    // travel window for the whole flight, the stop's dwell once arrived. All
-    // HTML overlays read this, so nothing appears before the ship gets there.
+    // 9) publish. A stop counts as REACHED while the ship is still settling
+    // the last half-radius into its orbit: the scan can start, and content
+    // arrives sooner. flightMV is otherwise the ship's real place in the
+    // journey — inside the travel window for the whole flight.
+    const reached = leg && remaining <= leg.arriveAt;
     journeyState.speed = v;
     journeyState.warp = warp;
     journeyState.thrust = thrust;
-    journeyState.brake = leg ? Math.max(0, -a) / ((leg.cruise * 1.875) / FLIGHT.brakeTime) : 0;
-    journeyState.accel = leg ? a / accelPeak : 0;
-    journeyState.lateral = THREE.MathUtils.clamp(latR / 50, -1, 1);
-    journeyState.bank = s.roll;
-    journeyState.u = leg ? leg.u0 + (leg.u1 - leg.u0) * frac : s.stop / (DWELLS.length - 1);
-    flightMV.set(leg ? travelProgress(leg, frac, DWELLS) : parkedProgress(s.stop));
+    journeyState.brake = brake;
+    journeyState.turn = s.turn;
+    journeyState.bank = s.camRoll;
+    journeyState.flying = !!leg;
+    journeyState.stop = leg ? leg.from.index : s.stop;
+    journeyState.dest = leg ? leg.to.index : s.stop;
+    journeyState.remaining = remaining;
+    journeyState.legLength = leg ? leg.length : 1;
+    journeyState.dep = leg ? pose.dep : 0;
+    journeyState.arr = leg ? pose.arr : 1;
+    journeyState.dir.copy(pose.heading);
+    journeyState.leg = leg;
+    journeyState.legS = s.s;
+    flightMV.set(
+      leg && !reached
+        ? travelProgress(leg.from.index, s.tFlight / TYPICAL_LEG)
+        : parkedProgress(leg ? leg.to.index : s.stop)
+    );
     speedMV.set(v);
     warpMV.set(warp);
   }, -2);

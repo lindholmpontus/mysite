@@ -1,12 +1,29 @@
-// Asteroids.jsx — the belt between Mars and Jupiter: a few distinct procedural
-// rocks (lumpy, cratered, elongated), instanced into slowly tumbling fields.
+// Asteroids.jsx — the inner edge of the belt, strung along the way out of
+// Mars orbit: a few distinct procedural rocks (lumpy, cratered, elongated),
+// instanced into a slowly tumbling field. From Mars they are debris drifting
+// in the middle distance; leave for Jupiter and the burn takes you straight
+// through them, rocks whipping past on every side, before the jump.
+//
+// The rocks are scattered around the NOMINAL Mars -> Jupiter path (dense near
+// the start, where the ship is still slow enough to see them). The real path
+// depends on when you leave, so each frame any rock that would come too near
+// the camera or the ship is nudged aside — nothing is ever flown through.
 // Deterministic layout; one draw call per rock shape.
+ 
 import React, { useEffect, useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import * as THREE from "three";
 import { mergeVertices } from "three/examples/jsm/utils/BufferGeometryUtils.js";
+import { STOPS_L, STOP_IDS } from "../journey/layout";
+import { buildLeg, legPoint, legTangent } from "../journey/flight";
+import { journeyState } from "../journey/journeyConfig";
 
 const SHAPES = 4;
+const FROM = STOP_IDS.indexOf("career"); // the field lies on the leg that leaves Mars
+const REACH = 1700; // how far along the path the field runs (world units)
+const SLEEP_BEYOND = 6000; // further from Mars than this, the field isn't drawn at all
+const CAMERA_CLEAR = 11; // no rock surface nearer the camera than this...
+const SHIP_CLEAR = 4.5; // ...or the ship than this
 
 function mulberry32(seed) {
   return function () {
@@ -67,41 +84,63 @@ function rockGeometry(rand, detail) {
   return g;
 }
 
-export default function Asteroids({
-  count = 120,
-  innerRadius = 95,
-  outerRadius = 135,
-  ySpread = 8,
-  position = [0, 0, 0],
-  detail = 3,
-}) {
+const _cam = new THREE.Vector3();
+const _ship = new THREE.Vector3();
+const _d = new THREE.Vector3();
+
+// push `p` out of a sphere of radius `clear` around `c` (both in the field's frame)
+function clearOf(p, c, clear) {
+  _d.copy(p).sub(c);
+  const dist = _d.length();
+  if (dist < clear && dist > 1e-4) p.copy(c).addScaledVector(_d, clear / dist);
+}
+
+export default function Asteroids({ count = 240, detail = 3 }) {
   const groupRef = useRef();
   const meshRefs = useRef([]);
 
-  const { geometries, material, fields } = useMemo(() => {
+  const { origin, geometries, material, fields } = useMemo(() => {
     const rand = mulberry32(42);
     const geometries = Array.from({ length: SHAPES }, () => rockGeometry(rand, detail));
     const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.95, metalness: 0 });
+
+    // the nominal way out: Mars orbit (mid-drift) -> Jupiter
+    const from = STOPS_L[FROM];
+    const leg = buildLeg(from, from.theta0 + from.driftMax / 2, 0, STOPS_L[FROM + 1]);
+    const origin = from.center.clone(); // rocks are placed relative to Mars (small numbers)
+
     // instances, dealt round-robin to the rock shapes
     const fields = Array.from({ length: SHAPES }, () => []);
     const tint = new THREE.Color();
+    const at = new THREE.Vector3();
+    const tan = new THREE.Vector3();
+    const n1 = new THREE.Vector3();
+    const n2 = new THREE.Vector3();
     for (let i = 0; i < count; i++) {
-      const angle = rand() * Math.PI * 2;
-      const radius = innerRadius + rand() * (outerRadius - innerRadius);
-      const size = 0.25 + Math.pow(rand(), 2) * 1.0; // many small, a few big
+      // crowd the start of the path; spread out (and get bigger) further off it
+      const s = 25 + REACH * Math.pow(rand(), 1.8);
+      const side = 15 + (120 + s * 0.22) * Math.pow(rand(), 1.4);
+      const ang = rand() * Math.PI * 2;
+      legPoint(leg, s, at);
+      legTangent(leg, s, tan);
+      n1.crossVectors(tan, new THREE.Vector3(0, 1, 0)).normalize();
+      n2.crossVectors(tan, n1);
+      at.addScaledVector(n1, Math.cos(ang) * side).addScaledVector(n2, Math.sin(ang) * side * 0.55);
+      const size = (0.5 + Math.pow(rand(), 2.4) * 6) * (0.55 + side / 170);
       // dark: real asteroids reflect ~5-25% of light — carbonaceous
       // grey-black to dusty grey-brown stony rock
       tint.setHSL(0.07 + rand() * 0.04, 0.05 + rand() * 0.1, 0.11 + rand() * 0.11);
       fields[i % SHAPES].push({
-        position: new THREE.Vector3(Math.cos(angle) * radius, (rand() - 0.5) * ySpread, Math.sin(angle) * radius),
+        position: at.clone().sub(origin),
         rotation: new THREE.Euler(rand() * Math.PI, rand() * Math.PI, rand() * Math.PI),
         scale: new THREE.Vector3(size * (0.8 + rand() * 0.6), size * (0.65 + rand() * 0.4), size * (0.8 + rand() * 0.5)),
+        size,
         spin: new THREE.Vector3(rand() - 0.5, rand() - 0.5, rand() - 0.5).multiplyScalar(0.25),
         color: tint.clone(),
       });
     }
-    return { geometries, material, fields };
-  }, [count, innerRadius, outerRadius, ySpread, detail]);
+    return { origin, geometries, material, fields };
+  }, [count, detail]);
 
   useEffect(
     () => () => {
@@ -122,14 +161,22 @@ export default function Asteroids({
   }, [fields]);
 
   const dummy = useMemo(() => new THREE.Object3D(), []);
-  useFrame((state, dt) => {
-    if (groupRef.current) groupRef.current.rotation.y += dt * 0.008;
+  // priority -1: after the CameraRig (-2), so rocks are cleared off this frame's path
+  useFrame((state) => {
+    const group = groupRef.current;
+    if (!group) return;
+    _cam.copy(state.camera.position).sub(origin);
+    group.visible = _cam.lengthSq() < SLEEP_BEYOND * SLEEP_BEYOND;
+    if (!group.visible) return;
+    _ship.copy(journeyState.shipPos).sub(origin);
     const t = state.clock.elapsedTime;
     fields.forEach((field, s) => {
       const mesh = meshRefs.current[s];
       if (!mesh) return;
       field.forEach((rock, i) => {
         dummy.position.copy(rock.position);
+        clearOf(dummy.position, _cam, CAMERA_CLEAR + rock.size);
+        clearOf(dummy.position, _ship, SHIP_CLEAR + rock.size);
         dummy.rotation.set(
           rock.rotation.x + rock.spin.x * t,
           rock.rotation.y + rock.spin.y * t,
@@ -141,10 +188,10 @@ export default function Asteroids({
       });
       mesh.instanceMatrix.needsUpdate = true;
     });
-  });
+  }, -1);
 
   return (
-    <group ref={groupRef} position={position}>
+    <group ref={groupRef} position={origin}>
       {fields.map((field, s) => (
         <instancedMesh
           key={s}

@@ -2,11 +2,11 @@
 // 3D scene. Intentionally minimal now: just a big, clear "scroll to launch" cue
 // over the sun (the name/briefing already happened on the terminal). Fades out
 // as the journey starts.
-import React from "react";
+import React, { memo } from "react";
 import { motion as Motion, useTransform } from "framer-motion";
 import { DWELLS } from "../journey/journeyConfig";
 
-export default function Hero({ progress }) {
+export default memo(function Hero({ progress }) {
   // parked at launch the ship's progress reads 0; the moment you launch it
   // jumps into the first travel window — fade out over the first third of it
   const leave = DWELLS[0].t1;
@@ -49,4 +49,4 @@ export default function Hero({ progress }) {
       </Motion.svg>
     </Motion.div>
   );
-}
+});

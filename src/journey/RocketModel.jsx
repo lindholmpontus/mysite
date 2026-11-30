@@ -1,11 +1,15 @@
 // RocketModel.jsx — the ship: a faceted twin-engine interceptor. Nose points
-// -Z, engines point +Z. All procedural geometry (no model download). The metal
-// reads through a tiny generated environment map — a warm key from behind (the
-// sun is behind you, you fly away from it), a cool rim and a crisp top strip —
-// so the facets catch highlights instead of rendering flat grey.
+// -Z, engines point +Z. All procedural geometry (no model download). The hull
+// is lit by the scene's real lights (the sun, and the glow of the nearest
+// planet); its metal also reads through a tiny generated environment map — a
+// warm key, a cool rim and a crisp top strip — which is turned every frame so
+// that key sits where the sun really is, and the facets catch their highlights
+// from the right side.
 //
 // exhaustRef: the plume group; Rocket stretches its scale.y (base-anchored at
 // the nozzles, so it only ever grows backward). lightRef: the engine light.
+// nozzleRefs: filled with the two nozzle-exit objects (the engine wakes start
+// there).
 /* eslint-disable react-hooks/immutability -- per-frame uniform / material updates */
 import React, { useEffect, useMemo, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
@@ -113,7 +117,7 @@ function buildEnvMap(gl) {
     m.lookAt(0, 0, 0);
     scene.add(m);
   };
-  panel("#fff0d8", 5, [0, 10, 32], [30, 14]); // the sun, behind the ship
+  panel("#fff0d8", 5, [0, 10, 32], [30, 14]); // the sun (toward +Z here; turned to its true bearing each frame)
   panel(ACCENT, 1.4, [-30, -8, -12], [22, 22]); // cool bounce, low left
   panel("#ffffff", 3.5, [0, 34, -4], [5, 36]); // crisp strip along the spine
 
@@ -183,10 +187,21 @@ const uvVertex = /* glsl */ `
 /* Model                                                               */
 /* ------------------------------------------------------------------ */
 
-export default function RocketModel({ exhaustRef, lightRef }) {
+// attitude thrusters: [x, y, z] on the hull, and the turn direction (+1 =
+// yawing left) each one fires for. Swinging the nose left takes a jet on the
+// nose's right and one on the tail's left.
+const RCS = [
+  { at: [0.36, 0.03, -1.15], fires: 1 },
+  { at: [-0.36, 0.03, -1.15], fires: -1 },
+  { at: [-0.8, 0.0, 1.35], fires: 1 },
+  { at: [0.8, 0.0, 1.35], fires: -1 },
+];
+
+export default function RocketModel({ exhaustRef, lightRef, nozzleRefs }) {
   const gl = useThree((s) => s.gl);
   const strobeRef = useRef();
   const retroRefs = useRef([]);
+  const rcsRefs = useRef([]);
 
   const kit = useMemo(() => {
     const env = buildEnvMap(gl);
@@ -205,8 +220,8 @@ export default function RocketModel({ exhaustRef, lightRef }) {
         retro: plumeGeometry(0.06),
       },
       mat: {
-        hull: new THREE.MeshStandardMaterial({ color: "#d3dae5", metalness: 0.6, roughness: 0.3, flatShading: true, envMap: env }),
-        dark: new THREE.MeshStandardMaterial({ color: "#363e4c", metalness: 0.75, roughness: 0.35, flatShading: true, envMap: env }),
+        hull: new THREE.MeshStandardMaterial({ color: "#d3dae5", metalness: 0.45, roughness: 0.36, flatShading: true, envMap: env, envMapIntensity: 0.75 }),
+        dark: new THREE.MeshStandardMaterial({ color: "#363e4c", metalness: 0.7, roughness: 0.38, flatShading: true, envMap: env, envMapIntensity: 0.75 }),
         nozzle: new THREE.MeshStandardMaterial({ color: "#1d222b", metalness: 0.85, roughness: 0.45, side: THREE.DoubleSide, envMap: env }),
         glass: new THREE.MeshPhysicalMaterial({
           color: "#07101f", metalness: 0.2, roughness: 0.05, clearcoat: 1, clearcoatRoughness: 0.04,
@@ -234,6 +249,7 @@ export default function RocketModel({ exhaustRef, lightRef }) {
         port: new THREE.MeshBasicMaterial({ color: new THREE.Color("#ff3b3b").multiplyScalar(3), toneMapped: false }),
         starboard: new THREE.MeshBasicMaterial({ color: new THREE.Color("#3bff7a").multiplyScalar(3), toneMapped: false }),
         strobe: new THREE.MeshBasicMaterial({ color: new THREE.Color("#ffffff").multiplyScalar(6), toneMapped: false }),
+        rcs: RCS.map(() => new THREE.SpriteMaterial({ map: glow, color: new THREE.Color("#cfe0ff").multiplyScalar(1.6), opacity: 0, ...additive })),
       },
     };
   }, [gl]);
@@ -243,16 +259,27 @@ export default function RocketModel({ exhaustRef, lightRef }) {
       kit.env.dispose();
       kit.glow.dispose();
       Object.values(kit.geo).forEach((g) => g.dispose());
-      Object.values(kit.mat).forEach((m) => m.dispose());
+      Object.values(kit.mat).flat().forEach((m) => m.dispose());
     },
     [kit]
   );
 
   useFrame((state) => {
     const t = state.clock.elapsedTime;
-    const { warp, thrust, brake } = journeyState;
+    const { warp, thrust, brake, turn, shipPos } = journeyState;
     const flicker = 1 + Math.sin(t * 31) * 0.05 + Math.sin(t * 53) * 0.04;
-    const { plume, core, nozzleGlow, halo, retro, retroHalo } = kit.mat;
+    const { plume, core, nozzleGlow, halo, retro, retroHalo, hull, dark, nozzle, glass, rcs } = kit.mat;
+    // turn the environment so its key light sits at the sun's true bearing
+    // (the sun is at the origin, so it lies along -shipPos)
+    const sunBearing = Math.atan2(-shipPos.x, -shipPos.z);
+    hull.envMapRotation.y = dark.envMapRotation.y = nozzle.envMapRotation.y = glass.envMapRotation.y = sunBearing;
+    // attitude thrusters puff while the ship is swinging its nose round
+    const swing = THREE.MathUtils.clamp(Math.abs(turn) * 1.1 - 0.12, 0, 1);
+    for (let i = 0; i < RCS.length; i++) {
+      const on = Math.sign(turn) === RCS[i].fires ? swing : 0;
+      rcs[i].opacity = on * (0.75 + 0.25 * Math.sin(t * 47 + i * 2.1));
+      if (rcsRefs.current[i]) rcsRefs.current[i].visible = on > 0.01;
+    }
     // main engines: flare on the punch-out, throttle back while braking
     const burn = Math.max(0, warp + thrust * 0.7 - brake * 0.35);
     plume.uniforms.uIntensity.value = (0.4 + burn * 1.2) * flicker;
@@ -330,7 +357,21 @@ export default function RocketModel({ exhaustRef, lightRef }) {
             <circleGeometry args={[0.2, 24]} />
           </mesh>
           <sprite position={[0, 0, NOZZLE_Z + 0.25]} scale={0.75} material={mat.halo} />
+          {/* where this engine's wake starts */}
+          <group ref={(g) => nozzleRefs && (nozzleRefs.current[side === 1 ? 0 : 1] = g)} position={[0, 0, NOZZLE_Z + 0.08]} />
         </group>
+      ))}
+
+      {/* attitude thrusters */}
+      {RCS.map((jet, i) => (
+        <sprite
+          key={i}
+          ref={(s) => (rcsRefs.current[i] = s)}
+          position={jet.at}
+          scale={0.5}
+          material={mat.rcs[i]}
+          visible={false}
+        />
       ))}
 
       {/* plumes — Rocket stretches this group's scale.y (local +Y = +Z) */}

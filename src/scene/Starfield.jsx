@@ -10,16 +10,15 @@ import { useFrame, useThree } from "@react-three/fiber";
 import { useTexture } from "@react-three/drei";
 import * as THREE from "three";
 import { textureUrl } from "./planets.config";
+import { GALAXY } from "../journey/layout";
 
 const SKY_RADIUS = 1500;
 const STAR_RADIUS = 1200;
 const SKY_BRIGHTNESS = 0.2; // the band is a backdrop: dim enough to keep space black
 
-// orientation of the galactic frame: the core sits ahead of the route (-Z), a
-// little left and above the lane, with the band crossing the view diagonally
-const GALAXY_YAW = 0.32;
-const GALAXY_PITCH = 0.1;
-const GALAXY_TILT = 0.55;
+// orientation of the galactic frame (shared with the route layout, which
+// aims the journey at the core): the band crosses the view diagonally
+const { yaw: GALAXY_YAW, pitch: GALAXY_PITCH, tilt: GALAXY_TILT } = GALAXY;
 
 function mulberry32(seed) {
   return function () {
@@ -144,11 +143,17 @@ export default function Starfield({ quality = "high", skyBrightness = SKY_BRIGHT
   const dpr = useThree((s) => s.viewport.dpr); // the canvas's real render ratio
 
   const { stars, starMaterial, skyMaterial } = useMemo(() => {
+    // The sky is a BACKDROP: drawn first and never depth-tested, so a planet
+    // 20,000 units away still covers the stars behind it (the star sphere is
+    // only 1,200 units out). The stars are additive but deliberately NOT
+    // flagged transparent — that keeps them in the opaque pass, ahead of
+    // every body, instead of being drawn over the planets afterwards.
     const starMaterial = new THREE.ShaderMaterial({
       uniforms: { uPixelRatio: { value: 1 } },
       vertexShader: starVertex,
       fragmentShader: starFragment,
-      transparent: true,
+      transparent: false,
+      depthTest: false,
       depthWrite: false,
       blending: THREE.AdditiveBlending,
     });
@@ -158,6 +163,7 @@ export default function Starfield({ quality = "high", skyBrightness = SKY_BRIGHT
       // a touch cool, so only the core reads warm (dim warm light goes brown)
       color: new THREE.Color(skyBrightness, skyBrightness * 1.01, skyBrightness * 1.1),
       side: THREE.BackSide,
+      depthTest: false,
       depthWrite: false,
       fog: false,
     });
@@ -181,7 +187,7 @@ export default function Starfield({ quality = "high", skyBrightness = SKY_BRIGHT
                 <sphereGeometry args={[SKY_RADIUS, 64, 32]} />
               </mesh>
             )}
-            <points geometry={stars} material={starMaterial} />
+            <points geometry={stars} material={starMaterial} renderOrder={-99} frustumCulled={false} />
           </group>
         </group>
       </group>

@@ -1,8 +1,11 @@
-// Outro.jsx — journey's end, drifting in deep space: "Mission complete" and the
-// full recovered dossier — every fragment (section) laid out at once, each
-// materializing in its planet's accent. Contact details live inside the Contact
-// fragment, so there's no separate CV/contact block here.
-import React, { useState } from "react";
+// Outro.jsx — journey's end, drifting in deep space. First a beat to look:
+// the view turns back toward the sun and the worlds you visited, under just
+// the "Mission complete" title. Then (after a few seconds, or as soon as you
+// scroll) the full recovered dossier comes up over it — every fragment
+// (section) laid out at once, each materializing in its planet's accent.
+// Contact details live inside the Contact fragment, so there's no separate
+// CV/contact block here.
+import React, { memo, useEffect, useState } from "react";
 import { motion as Motion, useTransform, useMotionValueEvent } from "framer-motion";
 import { DWELLS, STOPS } from "../journey/journeyConfig";
 import { PLANETS } from "../scene/planets.config";
@@ -19,28 +22,58 @@ const cardV = {
   }),
 };
 
-export default function Outro({ progress, onReturn }) {
+const LOOK_BACK_MS = 4200; // the look back gets this long before the dossier comes up on its own
+
+// memo: its props are stable (a MotionValue and a callback), so the page's
+// own re-renders — one lands just as the ship arrives at each planet — skip
+// this whole tree
+export default memo(function Outro({ progress, onReturn }) {
   const { t0 } = DWELLS[STOPS.length - 1];
   const opacity = useTransform(progress, [t0 - 0.01, t0 + 0.015], [0, 1]);
   const pointerEvents = useTransform(progress, (v) => (v > t0 - 0.004 ? "auto" : "none"));
 
-  // mount the dossier (and its stagger) only once we actually arrive, so the
-  // fragments materialize on cue instead of off-screen at page load
+  // arrived: the ship has reached deep space (the title shows). open: the
+  // dossier is up. Both reset if you leave, so a second visit plays again.
   const [arrived, setArrived] = useState(false);
+  const [open, setOpen] = useState(false);
   useMotionValueEvent(progress, "change", (v) => {
-    if (v > t0 - 0.004) setArrived(true);
+    const here = v > t0 - 0.004;
+    if (here !== arrived) setArrived(here);
+    if (!here && open) setOpen(false);
   });
+  useEffect(() => {
+    if (!arrived || open) return;
+    const show = () => setOpen(true);
+    const id = setTimeout(show, LOOK_BACK_MS);
+    // any scroll / swipe / key asks for it sooner
+    window.addEventListener("wheel", show, { passive: true });
+    window.addEventListener("touchmove", show, { passive: true });
+    window.addEventListener("keydown", show);
+    return () => {
+      clearTimeout(id);
+      window.removeEventListener("wheel", show);
+      window.removeEventListener("touchmove", show);
+      window.removeEventListener("keydown", show);
+    };
+  }, [arrived, open]);
 
   return (
     <Motion.div style={{ opacity, pointerEvents }} className="fixed inset-0 z-20">
-      {/* darken so the dossier reads cleanly over the starfield */}
-      <div
+      {/* darken so the dossier reads cleanly over the starfield — only once
+          the dossier is up: the look back needs the sky */}
+      <Motion.div
         aria-hidden="true"
         className="absolute inset-0 pointer-events-none"
         style={{ background: "linear-gradient(180deg, rgba(2,3,10,0.72), rgba(2,3,10,0.9) 60%, rgba(2,3,10,0.96))" }}
+        initial={false}
+        animate={{ opacity: open ? 1 : 0 }}
+        transition={{ duration: 0.9, ease: "easeOut" }}
       />
 
-      <div data-journey-scroll className="relative h-full overflow-y-auto overscroll-contain custom-scrollbar">
+      <div
+        data-journey-scroll
+        className={`relative h-full overscroll-contain custom-scrollbar ${open ? "overflow-y-auto" : "overflow-hidden"}`}
+      >
         <div className="mx-auto max-w-5xl px-5 sm:px-10 lg:px-16 py-16 sm:py-20">
           {/* header */}
           <header className="text-center mb-10 sm:mb-14">
@@ -51,7 +84,9 @@ export default function Outro({ progress, onReturn }) {
               Mission complete
             </h2>
             <p className="max-w-md mx-auto font-light text-sm text-white/55 mt-4 leading-relaxed">
-              Here's the whole dossier you pieced back together — every fragment, in one place.
+              {open
+                ? "Here's the whole dossier you pieced back together — every fragment, in one place."
+                : "That bright star is where you started."}
             </p>
           </header>
 
@@ -63,7 +98,7 @@ export default function Outro({ progress, onReturn }) {
               dissolve (display: contents) into one column in reading order. */}
           <Motion.div
             initial="hidden"
-            animate={arrived ? "show" : "hidden"}
+            animate={open ? "show" : "hidden"}
             className="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5 items-start"
           >
             {[0, 1].map((col) => (
@@ -76,7 +111,10 @@ export default function Outro({ progress, onReturn }) {
           </Motion.div>
 
           {/* back to the start */}
-          <div className="text-center mt-10 sm:mt-12">
+          <div
+            className="text-center mt-10 sm:mt-12 transition-opacity duration-700"
+            style={{ opacity: open ? 1 : 0 }}
+          >
             <button
               onClick={() => onReturn?.()}
               className="font-mono text-[10px] tracking-[0.3em] uppercase text-white/40 hover:text-white transition-colors duration-200 cursor-pointer"
@@ -110,7 +148,7 @@ export default function Outro({ progress, onReturn }) {
       </div>
     </Motion.div>
   );
-}
+});
 
 // one recovered fragment: a section's content framed in its planet's accent.
 // `order` only matters on narrow screens, where the column wrappers dissolve

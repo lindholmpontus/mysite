@@ -1,14 +1,21 @@
 // planetShaders.js — the realistic look, as three ShaderMaterials:
 //   - planet surface: Minnaert limb shading (real planets photograph as flat-ish
 //     discs, not Lambert "CG balls"), Earth's drifting clouds + cloud shadows +
-//     ocean sun glint, and the shadow Saturn's rings cast on the globe
+//     ocean sun glint, the shadow Saturn's rings cast on the globe, and the
+//     shadow of a moon passing between the planet and the sun
 //   - atmosphere shell: single-scattering ray march (Rayleigh + haze) — the thin
 //     bright limb, blue haze over the disc edge, and extinction of what's behind
 //   - Saturn's rings: a real radial opacity profile, lit/unlit face, and the
 //     planet's shadow across them
-// Light comes from `uSunPos` (the sun at the world origin in the flight
-// scene; a far-off direction in the scroll layout). Centres and ring axes are
-// derived from each mesh's own transform, so bodies can move freely.
+// Light comes from `uSunPos` (the sun, at the world origin). Centres and ring
+// axes are derived from each mesh's own transform, so bodies can move freely.
+//
+// PRECISION: the planets sit up to ~150,000 units from the origin, where a
+// 32-bit float only resolves ~0.01 units. Anything the eye can see jitter in —
+// vertex positions, the view ray, the camera's place inside an atmosphere a
+// fraction of a unit deep — is therefore taken from modelViewMatrix (which
+// three.js builds in doubles, relative to the camera) and rotated back to
+// world axes, never from `cameraPosition - worldPosition`.
 import * as THREE from "three";
 import { SUN_LIGHT } from "./planets.config";
 
@@ -24,6 +31,7 @@ const sunRadiance = () =>
 const surfaceVertex = /* glsl */ `
   varying vec2 vUv;
   varying vec3 vPosW;
+  varying vec3 vToCam;
   varying vec3 vNormalW;
   #ifdef USE_CLOUDS
   varying vec3 vEastW;
@@ -36,6 +44,8 @@ const surfaceVertex = /* glsl */ `
     vUv = uv;
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vPosW = wp.xyz;
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    vToCam = -(transpose(mat3(viewMatrix)) * mv.xyz); // camera-relative, world axes
     vNormalW = normalize(mat3(modelMatrix) * normal);
     #ifdef USE_RING_SHADOW
     vCenterW = (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
@@ -46,7 +56,7 @@ const surfaceVertex = /* glsl */ `
     // direction of increasing longitude (u) on three's SphereGeometry
     vEastW = mat3(modelMatrix) * vec3(position.z, 0.0, -position.x + 1e-4);
     #endif
-    gl_Position = projectionMatrix * viewMatrix * wp;
+    gl_Position = projectionMatrix * mv;
   }
 `;
 
@@ -68,14 +78,18 @@ const surfaceFragment = /* glsl */ `
   varying vec3 vCenterW;
   varying vec3 vRingNormalW;
   #endif
+  #ifdef USE_MOON_SHADOW
+  uniform vec4 uMoon; // xyz = the moon's centre (world), w = its radius
+  #endif
   varying vec2 vUv;
   varying vec3 vPosW;
+  varying vec3 vToCam;
   varying vec3 vNormalW;
 
   void main() {
     vec3 N = normalize(vNormalW);
     vec3 L = normalize(uSunPos - vPosW);
-    vec3 V = normalize(cameraPosition - vPosW);
+    vec3 V = normalize(vToCam);
     float mu0 = max(dot(N, L), 0.0);
     float mu = max(dot(N, V), 0.15);
 
@@ -116,6 +130,15 @@ const surfaceFragment = /* glsl */ `
     col *= 1.0 - 0.9 * onRing * textureLod(uRing, vec2(clamp(ru, 0.0, 1.0), 0.5), 0.0).a;
     #endif
 
+    #ifdef USE_MOON_SHADOW
+    // is the moon between this point and the sun? (how far its centre lies
+    // off the sun ray, against its radius — with a soft penumbra)
+    vec3 toMoon = uMoon.xyz - vPosW;
+    float ahead = dot(toMoon, L);
+    float miss = length(toMoon - L * ahead);
+    col *= 1.0 - 0.92 * step(0.0, ahead) * (1.0 - smoothstep(uMoon.w * 0.75, uMoon.w * 1.3, miss));
+    #endif
+
     gl_FragColor = vec4(col * uSunColor + albedo * uAmbient, 1.0);
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
@@ -123,8 +146,9 @@ const surfaceFragment = /* glsl */ `
 `;
 
 // maps: { map, clouds?, ocean? } (loaded textures); ring: { texture, inner,
-// outer } for the ring-shadow variant; sunPos: world position of the light
-export function createSurfaceMaterial({ maps, limb = 0.9, ring = null, sunPos = [0, 0, 0] }) {
+// outer } for the ring-shadow variant; moonShadow: a moon will report its
+// position (see Moons.jsx); sunPos: world position of the light
+export function createSurfaceMaterial({ maps, limb = 0.9, ring = null, moonShadow = false, sunPos = [0, 0, 0] }) {
   const defines = {};
   const uniforms = {
     uMap: { value: maps.map },
@@ -144,6 +168,10 @@ export function createSurfaceMaterial({ maps, limb = 0.9, ring = null, sunPos = 
     uniforms.uRing = { value: ring.texture };
     uniforms.uRingSpan = { value: new THREE.Vector2(ring.inner, ring.outer) };
   }
+  if (moonShadow) {
+    defines.USE_MOON_SHADOW = "";
+    uniforms.uMoon = { value: new THREE.Vector4(0, 1e9, 0, 1) }; // parked far away until a moon reports in
+  }
   return new THREE.ShaderMaterial({
     defines,
     uniforms,
@@ -157,13 +185,16 @@ export function createSurfaceMaterial({ maps, limb = 0.9, ring = null, sunPos = 
 /* ------------------------------------------------------------------ */
 
 const atmoVertex = /* glsl */ `
-  varying vec3 vPosW;
+  varying vec3 vRay; // camera -> this point of the shell, world axes
+  varying vec3 vCenterRel; // camera -> the planet's centre, world axes
   varying vec3 vCenterW;
   void main() {
-    vec4 wp = modelMatrix * vec4(position, 1.0);
-    vPosW = wp.xyz;
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    mat3 toWorld = transpose(mat3(viewMatrix));
+    vRay = toWorld * mv.xyz;
+    vCenterRel = toWorld * (modelViewMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
     vCenterW = (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
-    gl_Position = projectionMatrix * viewMatrix * wp;
+    gl_Position = projectionMatrix * mv;
   }
 `;
 
@@ -179,7 +210,8 @@ const atmoFragment = /* glsl */ `
   uniform float uG;
   uniform vec3 uSunPos;
   uniform vec3 uSunColor;
-  varying vec3 vPosW;
+  varying vec3 vRay;
+  varying vec3 vCenterRel;
   varying vec3 vCenterW;
 
   vec2 raySphere(vec3 o, vec3 d, float r) {
@@ -202,8 +234,8 @@ const atmoFragment = /* glsl */ `
   }
 
   void main() {
-    vec3 o = (cameraPosition - vCenterW) / uRadius;
-    vec3 d = normalize(vPosW - cameraPosition);
+    vec3 o = -vCenterRel / uRadius;
+    vec3 d = normalize(vRay);
     vec2 ta = raySphere(o, d, uTop);
     if (ta.x > ta.y || ta.y < 0.0) discard;
     float t0 = max(ta.x, 0.0);
@@ -224,7 +256,10 @@ const atmoFragment = /* glsl */ `
     for (int i = 0; i < STEPS; i++) {
       vec3 p = o + d * (t0 + ds * (float(i) + 0.5));
       float r = length(p);
-      float rho = exp(-(r - 1.0) / uH);
+      // clamped at the surface: rounding can put a sample a hair inside the
+      // globe, where the density would overflow (and one bad pixel is smeared
+      // across the whole frame by the bloom)
+      float rho = exp(-max(r - 1.0, 0.0) / uH);
       float dens = rho * ds;
       odView += dens * 0.5;
 
@@ -298,15 +333,18 @@ export function createAtmosphereMaterial({
 const ringVertex = /* glsl */ `
   varying vec2 vLocal;
   varying vec3 vPosW;
+  varying vec3 vToCam;
   varying vec3 vCenterW;
   varying vec3 vNormalW;
   void main() {
     vLocal = position.xy;
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vPosW = wp.xyz;
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    vToCam = -(transpose(mat3(viewMatrix)) * mv.xyz);
     vCenterW = (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
     vNormalW = normalize(mat3(modelMatrix) * vec3(0.0, 0.0, 1.0)); // ring built in XY
-    gl_Position = projectionMatrix * viewMatrix * wp;
+    gl_Position = projectionMatrix * mv;
   }
 `;
 
@@ -319,6 +357,7 @@ const ringFragment = /* glsl */ `
   uniform float uBright;
   varying vec2 vLocal;
   varying vec3 vPosW;
+  varying vec3 vToCam;
   varying vec3 vCenterW;
   varying vec3 vNormalW;
 
@@ -330,7 +369,7 @@ const ringFragment = /* glsl */ `
     if (tex.a < 0.004) discard;
 
     vec3 L = normalize(uSunPos - vPosW);
-    vec3 V = normalize(cameraPosition - vPosW);
+    vec3 V = normalize(vToCam);
 
     // the globe's shadow across the rings
     vec3 oc = vPosW - vCenterW;

@@ -5,14 +5,22 @@
 // behind reappears ahead), so they stream past at exactly the ship's true
 // speed. In flight each mote also draws a streak trailing along the ship's
 // velocity — a camera's motion blur, with real parallax: near motes smear
-// long, far ones barely — so the jump to cruise reads as speed lines.
+// long, far ones barely — so the burn out of orbit reads as speed lines.
+//
+// The journey spans ~160,000 units, far past what 32-bit floats can place to
+// a fraction of a unit, so the motes are computed RELATIVE to the camera (in
+// doubles) and drawn from a group that sits on it. In the jump itself the
+// ship crosses the whole box many times a frame; the motes fade out there and
+// the warp streaks take over.
 import React, { useMemo, useRef } from "react";
 import { useFrame } from "@react-three/fiber";
 import * as THREE from "three";
 import { journeyState } from "../journey/journeyConfig";
 
 const HALF = 42; // wrap-box half-extent around the camera
-const EXPOSURE = 0.05; // s — streak length = speed * exposure
+const SPAN = HALF * 2;
+const EXPOSURE = 0.05; // s — streak length = speed * exposure...
+const MAX_STREAK = 26; // ...up to this (world units)
 
 // deterministic RNG so the layout is render-pure (same trick as Asteroids)
 function mulberry32(seed) {
@@ -25,23 +33,24 @@ function mulberry32(seed) {
   };
 }
 
+// a world coordinate relative to the camera, wrapped into [-HALF, HALF)
 const wrap = (v, c) => {
-  // wrap a world coordinate into [c - HALF, c + HALF)
-  const d = (v - c + HALF) % (2 * HALF);
-  return c + (d < 0 ? d + 2 * HALF : d) - HALF;
+  const d = (v - c + HALF) % SPAN;
+  return (d < 0 ? d + SPAN : d) - HALF;
 };
 
 export default function SpaceDust({ count = 380 }) {
+  const groupRef = useRef();
   const pointsRef = useRef();
   const streakRef = useRef();
 
   const { base, dots, streaks } = useMemo(() => {
     const rand = mulberry32(91);
-    const base = new Float32Array(count * 3);
-    for (let i = 0; i < base.length; i++) base[i] = (rand() - 0.5) * 2 * HALF;
+    const base = new Float64Array(count * 3);
+    for (let i = 0; i < base.length; i++) base[i] = (rand() - 0.5) * SPAN;
 
     const dots = new THREE.BufferGeometry();
-    dots.setAttribute("position", new THREE.BufferAttribute(new Float32Array(base), 3));
+    dots.setAttribute("position", new THREE.BufferAttribute(new Float32Array(count * 3), 3));
 
     // two vertices per mote: head (bright) and tail (fades to black = nothing
     // under additive blending)
@@ -53,11 +62,21 @@ export default function SpaceDust({ count = 380 }) {
     return { base, dots, streaks };
   }, [count]);
 
+  // priority -1: after the CameraRig (-2), so the box sits on this frame's camera
   useFrame(({ camera }) => {
     const pts = pointsRef.current;
     const lines = streakRef.current;
-    if (!pts || !lines) return;
+    const group = groupRef.current;
+    if (!pts || !lines || !group) return;
     const { x: cx, y: cy, z: cz } = camera.position;
+    group.position.set(cx, cy, cz);
+
+    const { warp, speed } = journeyState;
+    // gone by the middle of the jump (see the note above)
+    const present = 1 - THREE.MathUtils.smoothstep(warp, 0.45, 0.85);
+    group.visible = present > 0.002;
+    if (!group.visible) return;
+
     const a = pts.geometry.attributes.position.array;
     for (let i = 0; i < a.length; i += 3) {
       a[i] = wrap(base[i], cx);
@@ -66,10 +85,10 @@ export default function SpaceDust({ count = 380 }) {
     }
     pts.geometry.attributes.position.needsUpdate = true;
     // a touch brighter at speed, near-invisible while parked
-    const warp = journeyState.warp;
-    pts.material.opacity = 0.16 + warp * 0.3;
+    const pace = Math.min(1, speed / 220);
+    pts.material.opacity = (0.16 + pace * 0.3) * present;
 
-    const len = journeyState.speed * EXPOSURE;
+    const len = Math.min(speed * EXPOSURE, MAX_STREAK);
     lines.visible = len > 0.05;
     if (lines.visible) {
       const d = journeyState.dir;
@@ -83,12 +102,12 @@ export default function SpaceDust({ count = 380 }) {
         l[j + 5] = a[i + 2] - d.z * len;
       }
       lines.geometry.attributes.position.needsUpdate = true;
-      lines.material.opacity = Math.min(1, warp * 1.4) * 0.55;
+      lines.material.opacity = Math.min(1, pace * 1.4) * 0.55 * present;
     }
-  });
+  }, -1);
 
   return (
-    <>
+    <group ref={groupRef}>
       <points ref={pointsRef} geometry={dots} frustumCulled={false}>
         <pointsMaterial
           color="#b9c4e0"
@@ -109,6 +128,6 @@ export default function SpaceDust({ count = 380 }) {
           blending={THREE.AdditiveBlending}
         />
       </lineSegments>
-    </>
+    </group>
   );
 }
